@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.tmp/
+*.tmp
+AGENTS.md
+HANDOFF.md
+评审/

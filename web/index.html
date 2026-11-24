@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>T3 Glass</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main id="hud" data-open="false" data-flow="idle" data-state="standby" aria-label="当前对话指标">
+    <span id="blur-core" aria-hidden="true"></span>
+    <svg id="glass-layer" viewBox="0 0 352 188" preserveAspectRatio="none" shape-rendering="geometricPrecision" aria-hidden="true">
+      <defs>
+        <clipPath id="hud-squircle-clip" clipPathUnits="userSpaceOnUse">
+          <path id="clip-path-d" d="" />
+        </clipPath>
+        <filter id="frost-noise" x="0%" y="0%" width="100%" height="100%">
+          <feTurbulence type="fractalNoise" baseFrequency="0.62" numOctaves="1" seed="7" stitchTiles="stitch" result="noise"/>
+          <feColorMatrix type="saturate" values="0" in="noise" result="mono"/>
+          <feComponentTransfer in="mono"><feFuncA type="linear" slope="0.035"/></feComponentTransfer>
+        </filter>
+        <linearGradient id="glass-body-grad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="rgba(32, 42, 56, 0.09)" />
+          <stop offset="36%" stop-color="rgba(28, 37, 51, 0.12)" />
+          <stop offset="76%" stop-color="rgba(26, 35, 48, 0.13)" />
+          <stop offset="100%" stop-color="rgba(33, 49, 61, 0.10)" />
+        </linearGradient>
+        <radialGradient id="glass-sheen-tl" cx="0%" cy="0%" r="48%">
+          <stop offset="0%" stop-color="rgba(255, 255, 255, 0.54)" />
+          <stop offset="18%" stop-color="rgba(255, 255, 255, 0.28)" />
+          <stop offset="44%" stop-color="rgba(255, 255, 255, 0.09)" />
+          <stop offset="76%" stop-color="rgba(255, 255, 255, 0.02)" />
+          <stop offset="100%" stop-color="rgba(255, 255, 255, 0)" />
+        </radialGradient>
+        <radialGradient id="glass-caustic-br" cx="100%" cy="100%" r="33%">
+          <stop offset="0%" stop-color="var(--caustic-a)" stop-opacity=".90" />
+          <stop offset="18%" stop-color="var(--caustic-b)" stop-opacity=".42" />
+          <stop offset="48%" stop-color="var(--caustic-c)" stop-opacity=".08" />
+          <stop offset="100%" stop-color="var(--caustic-c)" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <path id="glass-fill" fill="url(#glass-body-grad)" />
+      <g clip-path="url(#hud-squircle-clip)">
+        <path id="glass-sheen" fill="url(#glass-sheen-tl)" />
+        <path id="glass-caustic" fill="url(#glass-caustic-br)" />
+        <rect id="glass-frost-rect" x="0" y="0" width="352" height="188" filter="url(#frost-noise)" />
+      </g>
+    </svg>
+
+    <button id="surface" type="button" aria-expanded="false" aria-controls="details" aria-label="展开当前对话指标">
+      <span id="orbit" aria-hidden="true">
+        <svg viewBox="0 0 44 44" aria-hidden="true">
+          <defs>
+            <mask id="arc-extent" maskUnits="userSpaceOnUse" x="-2" y="-2" width="48" height="48">
+              <circle id="arc" cx="22" cy="22" r="20.5" pathLength="100" stroke-linecap="round" transform="rotate(-90 22 22)"/>
+            </mask>
+          </defs>
+          <circle class="rail-groove" cx="22" cy="22" r="20.5"/>
+          <circle class="rail" cx="22" cy="22" r="20.5"/>
+          <circle class="level" cx="22" cy="22" r="20.5" mask="url(#arc-extent)"/>
+          <g id="index-mark">
+            <circle class="arc-halo" cx="22" cy="1.5" r="4.0"/>
+            <circle class="arc-dot" cx="22" cy="1.5" r="1.55"/>
+          </g>
+        </svg>
+        <strong id="percent">—</strong>
+      </span>
+      <span id="morph-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span id="details" aria-hidden="true">
+        <span class="gauge-well">
+          <span id="context" class="context">
+            <span class="context-count"><b id="used">—</b><em> / </em><span id="limit">—</span></span>
+            <span id="ctx-pill" class="cache-pill hidden">缓存 —</span>
+          </span>
+        </span>
+        <span id="speed" class="speed-well">
+          <span class="model-head">
+            <span id="model">等待当前对话</span>
+            <span id="model-tag" class="model-tag hidden"></span>
+          </span>
+          <span class="rate-row">
+            <strong id="tps">—</strong><small>tok/s</small>
+            <span id="speed-label" class="speed-badge hidden"></span>
+          </span>
+          <svg class="spark" viewBox="0 0 206 28" preserveAspectRatio="none" aria-hidden="true">
+            <path id="spark-baseline" d="M2 22 H204" />
+            <path id="trend-fill" fill="url(#spark-area-grad)" />
+            <path id="trend" stroke="url(#spark-stroke)" />
+            <circle id="trend-tip-halo" r="4.2" visibility="hidden"/>
+            <circle id="trend-tip" r="2.1" visibility="hidden"/>
+          </svg>
+          <span id="throughput-row" class="throughput-row">
+            <span>峰值 <b id="peak-tps">—</b></span>
+            <span class="dot-sep">·</span>
+            <span>均速 <b id="avg-tps">—</b></span>
+            <span class="dot-sep">·</span>
+            <span>累计 <b id="total-out">—</b></span>
+          </span>
+        </span>
+        <span class="weekly">
+          <span class="caption weekly-title">周额度剩余</span>
+          <span class="quota-table">
+            <span id="codex-quota" class="bucket">
+              <small class="quota-name">Codex</small>
+              <i class="track"><i id="codex-fill"></i></i><b id="codex-value">—</b>
+            </span>
+            <span id="agy-quota"><span id="agy-groups"><span class="placeholder">Antigravity　—</span></span></span>
+          </span>
+        </span>
+      </span>
+    </button>
+
+    <canvas id="edge-waves" aria-hidden="true"></canvas>
+
+    <svg id="rim-layer" viewBox="0 0 352 188" preserveAspectRatio="none" shape-rendering="geometricPrecision" aria-hidden="true">
+      <defs>
+        <linearGradient id="rim-wall-grad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="white" stop-opacity=".78" />
+          <stop offset="52%" stop-color="white" stop-opacity=".12" />
+          <stop offset="100%" stop-color="var(--caustic-color)" stop-opacity=".44" />
+        </linearGradient>
+        <linearGradient id="rim-spec-grad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="white" stop-opacity=".90" />
+          <stop offset="24%" stop-color="white" stop-opacity=".48" />
+          <stop offset="62%" stop-color="white" stop-opacity=".14" />
+          <stop offset="100%" stop-color="var(--caustic-color)" stop-opacity=".52" />
+        </linearGradient>
+        <linearGradient id="arc-grad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="var(--arc-head)" />
+          <stop offset="48%" stop-color="var(--arc-mid)" />
+          <stop offset="100%" stop-color="var(--arc-tail)" />
+        </linearGradient>
+        <linearGradient id="spark-baseline-grad" gradientUnits="userSpaceOnUse" x1="2" y1="0" x2="204" y2="0">
+          <stop offset="0%" stop-color="white" stop-opacity="0" />
+          <stop offset="12%" stop-color="white" stop-opacity=".12" />
+          <stop offset="88%" stop-color="white" stop-opacity=".12" />
+          <stop offset="100%" stop-color="white" stop-opacity="0" />
+        </linearGradient>
+        <linearGradient id="spark-stroke" gradientUnits="userSpaceOnUse" x1="2" y1="0" x2="204" y2="0">
+          <stop offset="0%" stop-color="var(--spark-start)" />
+          <stop offset="52%" stop-color="var(--spark-mid)" />
+          <stop offset="100%" stop-color="var(--spark-end)" />
+        </linearGradient>
+        <linearGradient id="spark-area-grad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="28">
+          <stop offset="0%" stop-color="var(--spark-end)" stop-opacity=".30" />
+          <stop offset="58%" stop-color="var(--spark-mid)" stop-opacity=".11" />
+          <stop offset="100%" stop-color="var(--spark-start)" stop-opacity="0" />
+        </linearGradient>
+      </defs>
+      <g clip-path="url(#hud-squircle-clip)">
+        <path id="rim-bevel" fill="none" stroke="url(#rim-wall-grad)" stroke-width="1.8" />
+        <path id="rim-specular" fill="none" stroke="url(#rim-spec-grad)" stroke-width="1.0" />
+      </g>
+    </svg>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
