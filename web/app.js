@@ -20,6 +20,7 @@
 
   let caption = '', expanded = false, timer = 0;
   let request = null, last = null;
+  let positionSave = Promise.resolve();
   let pressed = null, dragged = false;
   let agySignature = '';
   const hud = el('hud');
@@ -746,10 +747,10 @@
     previous?.abort();
   }
 
-  async function refresh() {
+  async function refresh(clearSelection = false) {
     clearTimeout(timer);
     if (document.hidden) return;
-    if (!token || (bridge && !expanded && !caption)) {
+    if (!token || (bridge && !expanded && !caption && !clearSelection)) {
       updateLive(null, null);
       render(null);
       return;
@@ -781,7 +782,7 @@
       clearTimeout(timeout);
       if (request === controller) {
         request = null;
-        timer = setTimeout(refresh, delay);
+        if (!bridge || expanded || caption) timer = setTimeout(refresh, delay);
       }
     }
   }
@@ -830,13 +831,13 @@
     }
   });
 
-  async function save(patch) {
+  async function savePosition({right, bottom, monitor}) {
     if (!token) return;
     try {
       await fetch('/api/settings', {
         method: 'POST',
         headers: {'X-Hud-Token': token, 'Content-Type': 'application/json'},
-        body: JSON.stringify(patch)
+        body: JSON.stringify({free_right: right, free_bottom: bottom, free_monitor: monitor})
       });
     } catch {}
   }
@@ -851,12 +852,9 @@
       last = null;
       updateLive(null, null);
       render(null);
-      refresh();
+      refresh(!caption);
     }
-    if (msg?.type === 'setDockMode') save({dock_mode: msg.mode});
-    if (msg?.type === 'saveOffsets') save({
-      offset_right: msg.offsetRight, offset_bottom: msg.offsetBottom, free_right: msg.freeRight, free_bottom: msg.freeBottom
-    });
+    if (msg?.type === 'savePosition') positionSave = positionSave.then(() => savePosition(msg));
   });
 
   reduce.addEventListener('change', () => {

@@ -6,7 +6,9 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -31,7 +33,6 @@ namespace T3GlassHud
         public const int WM_NCHITTEST = 0x0084;
         public const int HTTRANSPARENT = -1;
         public const int MA_NOACTIVATE = 3;
-        public const int GWLP_HWNDPARENT = -8;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_NOCOPYBITS = 0x0100;
         public const uint SWP_NOZORDER = 0x0004;
@@ -77,15 +78,6 @@ namespace T3GlassHud
             public int Bottom;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        public struct RECT
-        {
-            public int Left;
-            public int Top;
-            public int Right;
-            public int Bottom;
-        }
-
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll")]
@@ -101,9 +93,6 @@ namespace T3GlassHud
         public static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
-        public static extern bool IsIconic(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -116,13 +105,7 @@ namespace T3GlassHud
         public static extern int GetWindowTextLength(IntPtr hWnd);
 
         [DllImport("user32.dll")]
-        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-        [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
-        public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -144,6 +127,7 @@ namespace T3GlassHud
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool DestroyIcon(IntPtr hIcon);
+
     }
 
     [ComImport, Guid("29E691FA-4567-4DCA-B319-D0F207EB6807"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -503,6 +487,7 @@ namespace T3GlassHud
             SupportsHostBackdrop = HostBackdropSupported();
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
+            TopMost = true;
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
@@ -641,6 +626,177 @@ namespace T3GlassHud
         }
     }
 
+    internal sealed class T3SessionWindow
+    {
+        private enum Kind { Other, Desktop, Browser }
+        private const string Product = @"T3 Code(?: \((?:Stable|Beta|Nightly)\))?";
+        private const string Version = @"(?:\s+v?\d+(?:\.\d+)*(?:-[\w.-]+)?(?:\+[\w.-]+)?)?";
+        private const string Separator = @"\s*[-—–·]\s*";
+        private static readonly Regex DesktopName = new Regex("^" + Product + "$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex HomeCaption = new Regex("^" + Product + Version + "$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex BrowserCaption = new Regex(
+            @"^(?:(.+?)" + Separator + ")?" + Product + Version + "(?:" + Separator
+            + @"(?:Microsoft Edge|Google Chrome|Mozilla Firefox|Brave(?: Browser)?))?$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private IntPtr _selected;
+        private uint _selectedPid;
+        private Kind _selectedKind;
+        private uint _foregroundPid;
+        private Kind _foregroundKind;
+        private DateTime _nextScan;
+
+        private static Kind ClassifyProcess(string name)
+        {
+            if (DesktopName.IsMatch(name)) return Kind.Desktop;
+            switch (name.ToLowerInvariant())
+            {
+                case "chrome":
+                case "msedge":
+                case "firefox":
+                case "brave": return Kind.Browser;
+                default: return Kind.Other;
+            }
+        }
+
+        private static Kind ProcessKind(uint pid)
+        {
+            if (pid != 0)
+            {
+                try
+                {
+                    using (Process process = Process.GetProcessById((int)pid))
+                        return ClassifyProcess(process.ProcessName);
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+            return Kind.Other;
+        }
+
+        private static bool IsDesktopWindow(IntPtr hwnd)
+        {
+            var name = new StringBuilder(64);
+            NativeMethods.GetClassName(hwnd, name, name.Capacity);
+            return name.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal);
+        }
+
+        private static uint WindowPid(IntPtr hwnd)
+        {
+            // An iconic window is still visible to Win32 and retains its caption.
+            int cloaked;
+            if (hwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(hwnd)
+                || (NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0
+                    && cloaked != 0)) return 0;
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+            return pid;
+        }
+
+        private static string ReadTitle(IntPtr hwnd, Kind kind)
+        {
+            var buffer = new StringBuilder(NativeMethods.GetWindowTextLength(hwnd) + 1);
+            NativeMethods.GetWindowText(hwnd, buffer, buffer.Capacity);
+            string caption = buffer.ToString().Trim();
+            if (kind == Kind.Browser)
+            {
+                caption = ReadBrowserTitle(caption);
+                if (caption == null) return null;
+            }
+            return HomeCaption.IsMatch(caption) ? "" : caption;
+        }
+
+        private static string ReadBrowserTitle(string caption)
+        {
+            Match match = BrowserCaption.Match(caption);
+            return match.Success ? match.Groups[1].Value.Trim() : null;
+        }
+
+        private void Select(IntPtr hwnd, uint pid, Kind kind)
+        {
+            _selected = hwnd;
+            _selectedPid = pid;
+            _selectedKind = kind;
+        }
+
+        public string ReadCaption(IntPtr foreground)
+        {
+            uint pid = WindowPid(foreground);
+            if (pid != _foregroundPid)
+            {
+                _foregroundPid = pid;
+                _foregroundKind = ProcessKind(pid);
+            }
+            if (_foregroundKind == Kind.Browser || (_foregroundKind == Kind.Desktop && IsDesktopWindow(foreground)))
+            {
+                string caption = ReadTitle(foreground, _foregroundKind);
+                if (caption != null)
+                {
+                    Select(foreground, pid, _foregroundKind);
+                    return caption;
+                }
+            }
+
+            if (_selected != IntPtr.Zero)
+            {
+                if (WindowPid(_selected) == _selectedPid)
+                    return ReadTitle(_selected, _selectedKind) ?? "";
+                _selected = IntPtr.Zero;
+                return "";
+            }
+
+            if (DateTime.UtcNow >= _nextScan)
+            {
+                _nextScan = DateTime.UtcNow.AddSeconds(1);
+                return ReadSingleDesktop();
+            }
+            return "";
+        }
+
+        private string ReadSingleDesktop()
+        {
+            // At launch, there is only a desktop selection if one T3 window is open.
+            var desktopPids = new HashSet<uint>();
+            foreach (Process process in Process.GetProcesses())
+            {
+                using (process)
+                {
+                    if (ProcessKindForScan(process) == Kind.Desktop)
+                        desktopPids.Add((uint)process.Id);
+                }
+            }
+            if (desktopPids.Count == 0) return "";
+
+            IntPtr candidate = IntPtr.Zero;
+            uint candidatePid = 0;
+            NativeMethods.EnumWindows(delegate(IntPtr hwnd, IntPtr unused)
+            {
+                if (!IsDesktopWindow(hwnd)) return true;
+                uint pid = WindowPid(hwnd);
+                if (!desktopPids.Contains(pid) || NativeMethods.GetWindowTextLength(hwnd) == 0) return true;
+                if (candidate != IntPtr.Zero)
+                {
+                    candidate = IntPtr.Zero;
+                    return false;
+                }
+                candidate = hwnd;
+                candidatePid = pid;
+                return true;
+            }, IntPtr.Zero);
+            if (candidate == IntPtr.Zero) return "";
+            Select(candidate, candidatePid, Kind.Desktop);
+            return ReadTitle(candidate, Kind.Desktop);
+        }
+
+        private static Kind ProcessKindForScan(Process process)
+        {
+            try { return ClassifyProcess(process.ProcessName); }
+            catch (InvalidOperationException) { return Kind.Other; }
+            catch (System.ComponentModel.Win32Exception) { return Kind.Other; }
+        }
+    }
+
     internal sealed class HudForm : Form
     {
         private string _url;
@@ -653,21 +809,14 @@ namespace T3GlassHud
 
         private WebView2 _webView;
         private NotifyIcon _tray;
-        private ToolStripMenuItem _dockMenuItem;
-        private System.Windows.Forms.Timer _followTimer;
+        private System.Windows.Forms.Timer _sessionTimer;
         private System.Windows.Forms.Timer _dragTimer;
 
-        private readonly HashSet<uint> _t3Pids = new HashSet<uint>();
-        private DateTime _lastPidScan = DateTime.MinValue;
-        private IntPtr _t3Hwnd = IntPtr.Zero;
-        private IntPtr _currentOwner = IntPtr.Zero;
-        private string _lastWinTitle = "";
-
-        private string _dockMode = "t3";
-        private int _offsetRight = 28;
-        private int _offsetBottom = 22;
+        private readonly T3SessionWindow _session = new T3SessionWindow();
+        private string _lastWinTitle;
         private int _freeRight = 28;
         private int _freeBottom = 64;
+        private string _freeMonitor = "";
         private const int CompactSize = 54;
         private const int DetailWidth = 352;
         private const int DetailHeight = 188;
@@ -685,21 +834,16 @@ namespace T3GlassHud
         private Size _postedCanvas;
         private double _postedScale, _postedWidthProgress, _postedHeightProgress;
         private bool _postedExpanded;
-        private bool _expanded, _hasWindowSample;
-        private NativeMethods.RECT _sampledRect;
+        private bool _expanded;
         private readonly Stopwatch _morphClock = new Stopwatch();
         private readonly System.Windows.Forms.Timer _morphTimer = new System.Windows.Forms.Timer { Interval = 12 };
         private Rectangle _lastBounds = Rectangle.Empty;
-        private bool _isTopMost = false;
         private GlassBackdropForm _backdrop;
-        private IntPtr _backdropOwner = IntPtr.Zero;
         private readonly System.Windows.Forms.Timer _motionSettleTimer = new System.Windows.Forms.Timer { Interval = 160 };
 
         private bool _dragging = false;
         private Point _dragStartMouse;
-        private int _dragStartOffsetR;
-        private int _dragStartOffsetB;
-        private bool _dragInT3Mode;
+        private Point _dragStartAnchor;
 
         public HudForm(string url, string runtimeRoot)
         {
@@ -716,6 +860,7 @@ namespace T3GlassHud
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
+            TopMost = true;
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
@@ -791,25 +936,28 @@ namespace T3GlassHud
             SyncBackdrop();
         }
 
+        protected override void OnLoad(EventArgs e)
+        {
+            UpdatePosition();
+            base.OnLoad(e);
+        }
+
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             StopMorph();
             _morphTimer.Dispose();
             _motionSettleTimer.Stop();
             _motionSettleTimer.Dispose();
-            if (_followTimer != null) _followTimer.Stop();
-            if (_dragTimer != null) _dragTimer.Stop();
+            _sessionTimer.Dispose();
+            _dragTimer.Dispose();
             if (_backdrop != null)
             {
                 try { _backdrop.Close(); _backdrop.Dispose(); }
                 catch { }
                 _backdrop = null;
             }
-            if (_tray != null)
-            {
-                _tray.Visible = false;
-                _tray.Dispose();
-            }
+            _tray.Visible = false;
+            _tray.Dispose();
             base.OnFormClosed(e);
         }
 
@@ -850,7 +998,7 @@ namespace T3GlassHud
             PostGlassClip();
         }
 
-        private void SyncBackdrop(bool updateZOrder = false)
+        private void SyncBackdrop()
         {
             if (!IsHandleCreated || _backdrop == null || _backdrop.IsDisposed) return;
             bool composition = _backdrop.SupportsHostBackdrop;
@@ -870,26 +1018,15 @@ namespace T3GlassHud
             }
             bool needsHandle = !_backdrop.IsHandleCreated;
             if (needsHandle) _backdrop.Bounds = frame;
-            if (_backdrop.TopMost != _isTopMost)
-            {
-                _backdrop.TopMost = _isTopMost;
-                updateZOrder = true;
-            }
             IntPtr backdropHwnd = _backdrop.Handle;
             if (needsHandle && composition) _backdrop.SetClip(ClientSize, _clipOutline, Region);
-            if (_backdropOwner != _currentOwner)
-            {
-                NativeMethods.SetWindowLongPtr(backdropHwnd, NativeMethods.GWLP_HWNDPARENT, _currentOwner);
-                _backdropOwner = _currentOwner;
-                updateZOrder = true;
-            }
-            if (!_backdrop.Visible)
+            bool showing = !_backdrop.Visible;
+            if (showing)
             {
                 _backdrop.Bounds = frame;
                 _backdrop.Show();
-                updateZOrder = true;
             }
-            if (frame != _backdropBounds || updateZOrder)
+            if (frame != _backdropBounds || showing)
             {
                 NativeMethods.SetWindowPos(backdropHwnd, Handle, frame.X, frame.Y, frame.Width, frame.Height,
                     NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
@@ -953,7 +1090,7 @@ namespace T3GlassHud
                 StopMorph();
                 _panelWidth = value ? DetailWidth : CompactSize;
                 _panelHeight = value ? DetailHeight : CompactSize;
-                UpdatePosition(true);
+                UpdatePosition();
                 return;
             }
             NotifyMotion();
@@ -982,7 +1119,7 @@ namespace T3GlassHud
             _panelWidth = _morphStartWidth + ((_expanded ? DetailWidth : CompactSize) - _morphStartWidth) * width;
             _panelHeight = _morphStartHeight + ((_expanded ? DetailHeight : CompactSize) - _morphStartHeight) * height;
             if (ms >= duration) StopMorph();
-            UpdatePosition(true);
+            UpdatePosition();
         }
 
         private void ApplyDwmGlass()
@@ -1037,16 +1174,9 @@ namespace T3GlassHud
                 if (data == null) return;
 
                 object val;
-                if (data.TryGetValue("dock_mode", out val) && val is string)
-                {
-                    string mode = (string)val;
-                    if (mode == "t3" || mode == "global") _dockMode = mode;
-                }
-                if (data.TryGetValue("offset_right", out val) && val is int) _offsetRight = (int)val;
-                if (data.TryGetValue("offset_bottom", out val) && val is int) _offsetBottom = (int)val;
-                if (data.TryGetValue("free_right", out val) && val is int) _freeRight = (int)val;
-                if (data.TryGetValue("free_bottom", out val) && val is int) _freeBottom = (int)val;
-
+                if (data.TryGetValue("free_right", out val) && val is int) _freeRight = Math.Max(0, (int)val);
+                if (data.TryGetValue("free_bottom", out val) && val is int) _freeBottom = Math.Max(0, (int)val);
+                if (data.TryGetValue("free_monitor", out val) && val is string) _freeMonitor = (string)val;
             }
             catch
             {
@@ -1094,24 +1224,13 @@ namespace T3GlassHud
         {
             ContextMenuStrip menu = new ContextMenuStrip();
 
-            _dockMenuItem = new ToolStripMenuItem(DockMenuLabel());
-            _dockMenuItem.Click += delegate
+            menu.Items.Add("重置桌面位置", null, delegate
             {
-                _dockMode = (_dockMode == "t3") ? "global" : "t3";
-                _dockMenuItem.Text = DockMenuLabel();
-                PostToWeb(new { type = "setDockMode", mode = _dockMode });
-                UpdatePosition();
-            };
-            menu.Items.Add(_dockMenuItem);
-
-            menu.Items.Add("重置停靠位置", null, delegate
-            {
-                _offsetRight = 28;
-                _offsetBottom = 22;
                 _freeRight = 28;
                 _freeBottom = 64;
-                PostOffsetsToWeb();
+                _freeMonitor = "";
                 UpdatePosition();
+                SaveDesktopPosition();
             });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出悬浮窗", null, delegate { Application.Exit(); });
@@ -1123,11 +1242,6 @@ namespace T3GlassHud
                 ContextMenuStrip = menu,
                 Visible = true
             };
-        }
-
-        private string DockMenuLabel()
-        {
-            return _dockMode == "t3" ? "切换为全局桌面置顶" : "切换为吸附 T3 窗口";
         }
 
         private void ReadEndpoint()
@@ -1194,17 +1308,18 @@ namespace T3GlassHud
 
         private void InitTimers()
         {
-            _followTimer = new System.Windows.Forms.Timer { Interval = 180 };
-            _followTimer.Tick += delegate
+            _sessionTimer = new System.Windows.Forms.Timer { Interval = 180 };
+            _sessionTimer.Tick += delegate
             {
                 if (DateTime.UtcNow >= _nextEndpointCheck)
                 {
                     _nextEndpointCheck = DateTime.UtcNow.AddSeconds(2);
                     ReadEndpoint();
                 }
-                if (!_dragging) UpdatePosition();
+                PublishSessionCaption();
+                if (!_dragging && !_morphTimer.Enabled) UpdatePosition();
             };
-            _followTimer.Start();
+            _sessionTimer.Start();
 
             _dragTimer = new System.Windows.Forms.Timer { Interval = 16 };
             _dragTimer.Tick += OnDragTick;
@@ -1224,7 +1339,7 @@ namespace T3GlassHud
                 {
                     SetExpanded(false, false);
                     _lastWinTitle = null;
-                    UpdatePosition();
+                    PublishSessionCaption();
                     PostGlassClip(true);
                 }
                 else if (type == "presentation")
@@ -1260,16 +1375,16 @@ namespace T3GlassHud
             return false;
         }
 
-        private void PostOffsetsToWeb()
+        private void PublishSessionCaption()
         {
-            PostToWeb(new
-            {
-                type = "saveOffsets",
-                offsetRight = _offsetRight,
-                offsetBottom = _offsetBottom,
-                freeRight = _freeRight,
-                freeBottom = _freeBottom
-            });
+            string caption = _session.ReadCaption(NativeMethods.GetForegroundWindow());
+            if (caption != _lastWinTitle && PostToWeb(new { type = "winTitle", title = caption }))
+                _lastWinTitle = caption;
+        }
+
+        private void SaveDesktopPosition()
+        {
+            PostToWeb(new { type = "savePosition", right = _freeRight, bottom = _freeBottom, monitor = _freeMonitor });
         }
 
         private void StartDrag()
@@ -1277,144 +1392,39 @@ namespace T3GlassHud
             _dragging = true;
             NotifyMotion();
             _dragStartMouse = Cursor.Position;
-            _dragInT3Mode = (_dockMode == "t3" && _t3Hwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(_t3Hwnd) && !NativeMethods.IsIconic(_t3Hwnd));
-            _dragStartOffsetR = _dragInT3Mode ? _offsetRight : _freeRight;
-            _dragStartOffsetB = _dragInT3Mode ? _offsetBottom : _freeBottom;
+            _dragStartAnchor = new Point(_lastBounds.X + _visibleClip.Right, _lastBounds.Y + _visibleClip.Bottom);
             _dragTimer.Start();
+        }
+
+        private void PlaceDraggedAnchor(Point anchor, Screen screen, double scale)
+        {
+            Rectangle workArea = screen.WorkingArea;
+            _freeMonitor = screen.DeviceName;
+            _freeRight = Math.Max(0, (int)Math.Round((workArea.Right - anchor.X) / scale));
+            _freeBottom = Math.Max(0, (int)Math.Round((workArea.Bottom - anchor.Y) / scale));
+            UpdatePosition();
         }
 
         private void OnDragTick(object sender, EventArgs e)
         {
-            if (!_dragging)
-            {
-                _dragTimer.Stop();
-                return;
-            }
+            Point cursor = Cursor.Position;
+            var anchor = new Point(_dragStartAnchor.X + cursor.X - _dragStartMouse.X,
+                                   _dragStartAnchor.Y + cursor.Y - _dragStartMouse.Y);
+            Screen screen = Screen.FromPoint(anchor);
+            double scale = GetScale();
+            PlaceDraggedAnchor(anchor, screen, scale);
+            double currentScale = GetScale();
+            if (scale != currentScale) PlaceDraggedAnchor(anchor, screen, currentScale);
 
             if ((NativeMethods.GetAsyncKeyState(0x01) & 0x8000) == 0)
             {
                 _dragging = false;
                 _dragTimer.Stop();
-                PostOffsetsToWeb();
-                return;
-            }
-
-            double scale = GetScale();
-            Point cur = Cursor.Position;
-            int dxDip = (int)Math.Round((cur.X - _dragStartMouse.X) / scale);
-            int dyDip = (int)Math.Round((cur.Y - _dragStartMouse.Y) / scale);
-
-            if (_dragInT3Mode)
-            {
-                _offsetRight = Math.Max(-100, Math.Min(1200, _dragStartOffsetR - dxDip));
-                _offsetBottom = Math.Max(-100, Math.Min(900, _dragStartOffsetB - dyDip));
-            }
-            else
-            {
-                _freeRight = Math.Max(0, Math.Min(2000, _dragStartOffsetR - dxDip));
-                _freeBottom = Math.Max(0, Math.Min(1400, _dragStartOffsetB - dyDip));
-            }
-            UpdatePosition();
-        }
-
-        private DateTime _lastWindowScan = DateTime.MinValue;
-        private uint _foregroundPid;
-        private bool _foregroundIsBrowser;
-
-        private void RefreshT3Pids()
-        {
-            if ((DateTime.UtcNow - _lastPidScan).TotalSeconds < 3) return;
-            _lastPidScan = DateTime.UtcNow;
-            _t3Pids.Clear();
-            foreach (string name in new string[] { "T3 Code (Beta)", "T3 Code" })
-            {
-                foreach (Process p in Process.GetProcessesByName(name))
-                {
-                    using (p) { _t3Pids.Add((uint)p.Id); }
-                }
+                SaveDesktopPosition();
             }
         }
 
-        private static string Caption(IntPtr window)
-        {
-            StringBuilder buffer = new StringBuilder(NativeMethods.GetWindowTextLength(window) + 1);
-            NativeMethods.GetWindowText(window, buffer, buffer.Capacity);
-            return buffer.ToString();
-        }
-
-        private bool IsT3Desktop(IntPtr window, out NativeMethods.RECT rect)
-        {
-            rect = new NativeMethods.RECT();
-            if (window == IntPtr.Zero || !NativeMethods.IsWindowVisible(window)) return false;
-            uint pid;
-            NativeMethods.GetWindowThreadProcessId(window, out pid);
-            if (!_t3Pids.Contains(pid)) return false;
-            StringBuilder cls = new StringBuilder(64);
-            NativeMethods.GetClassName(window, cls, cls.Capacity);
-            int cloaked;
-            if (!cls.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal)
-                || (NativeMethods.DwmGetWindowAttribute(window, NativeMethods.DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0))
-                return false;
-            return NativeMethods.GetWindowRect(window, out rect) && (NativeMethods.IsIconic(window)
-                || (rect.Right - rect.Left >= 320 && rect.Bottom - rect.Top >= 220));
-        }
-
-        private string BrowserThreadCaption(IntPtr window)
-        {
-            uint pid;
-            NativeMethods.GetWindowThreadProcessId(window, out pid);
-            if (pid != _foregroundPid)
-            {
-                _foregroundPid = pid;
-                _foregroundIsBrowser = false;
-                try
-                {
-                    using (Process p = Process.GetProcessById((int)pid))
-                    {
-                        string name = p.ProcessName.ToLowerInvariant();
-                        _foregroundIsBrowser = name == "msedge" || name == "chrome" || name == "firefox" || name == "brave";
-                    }
-                }
-                catch (ArgumentException) { }
-                catch (InvalidOperationException) { }
-            }
-            if (!_foregroundIsBrowser) return "";
-            string text = Caption(window);
-            int suffix = text.LastIndexOf(" - T3 Code", StringComparison.OrdinalIgnoreCase);
-            return suffix > 0 ? text.Substring(0, suffix) : "";
-        }
-
-        private IntPtr FindT3Window(out NativeMethods.RECT rect, out string title)
-        {
-            RefreshT3Pids();
-            IntPtr current = NativeMethods.GetForegroundWindow();
-            if (IsT3Desktop(current, out rect)) { title = Caption(current); return current; }
-            title = BrowserThreadCaption(current);
-            if (title.Length > 0 && NativeMethods.GetWindowRect(current, out rect)) return current;
-            if (IsT3Desktop(_t3Hwnd, out rect)) { title = Caption(_t3Hwnd); return _t3Hwnd; }
-
-            title = "";
-            IntPtr found = IntPtr.Zero;
-            if ((DateTime.UtcNow - _lastWindowScan).TotalSeconds >= 1)
-            {
-                _lastWindowScan = DateTime.UtcNow;
-                NativeMethods.EnumWindows(delegate(IntPtr hwnd, IntPtr unused)
-                {
-                    NativeMethods.RECT candidate;
-                    if (!IsT3Desktop(hwnd, out candidate) || NativeMethods.IsIconic(hwnd)) return true;
-                    found = hwnd;
-                    return false;
-                }, IntPtr.Zero);
-            }
-            if (found != IntPtr.Zero)
-            {
-                NativeMethods.GetWindowRect(found, out rect);
-                title = Caption(found);
-            }
-            return found;
-        }
-
-        private Rectangle DockBounds(Point anchor, Rectangle workArea, double width, double height)
+        private Rectangle DesktopBounds(Point anchor, Rectangle workArea, double width, double height)
         {
             int w = ScaleDip(width), h = ScaleDip(height);
             int x = Math.Max(workArea.Left + 4, Math.Min(workArea.Right - w - 4, anchor.X - w));
@@ -1422,102 +1432,50 @@ namespace T3GlassHud
             return new Rectangle(x, y, w, h);
         }
 
-        private void PlacePanel(Point anchor, Rectangle workArea, IntPtr insertAfter, bool updateZOrder)
+        private Screen DesktopScreen()
         {
-            // Dock the painted box, then add the transparent backing margin.
-            int pad = GuardPad;
-            Rectangle frame = Rectangle.Inflate(DockBounds(anchor, workArea, DetailWidth, DetailHeight), pad, pad);
-            if (_lastBounds != Rectangle.Empty && frame.Location != _lastBounds.Location) NotifyMotion();
-            if (frame != _lastBounds || updateZOrder)
-            {
-                uint flags = NativeMethods.SWP_NOACTIVATE;
-                if (!updateZOrder) flags |= NativeMethods.SWP_NOZORDER;
-                if (frame.Size != _lastBounds.Size) flags |= NativeMethods.SWP_NOCOPYBITS;
-                _lastBounds = frame;
-                NativeMethods.SetWindowPos(Handle, insertAfter, frame.X, frame.Y, frame.Width, frame.Height, flags);
-            }
-            Rectangle visible = DockBounds(anchor, workArea, _panelWidth, _panelHeight);
-            visible.Offset(-frame.X, -frame.Y);
-            ClipToGlass(visible);
-            SyncBackdrop(updateZOrder);
+            foreach (Screen screen in Screen.AllScreens)
+                if (screen.DeviceName == _freeMonitor) return screen;
+            return Screen.PrimaryScreen;
         }
 
-        private void UpdatePosition(bool animationFrame = false)
+        private void UpdatePosition()
         {
             if (!IsHandleCreated) return;
 
-            if (!animationFrame || !_hasWindowSample)
+            Rectangle workArea = DesktopScreen().WorkingArea;
+            double scale = GetScale();
+            Point anchor = new Point(workArea.Right - (int)Math.Round(Math.Min(workArea.Width, scale * _freeRight)),
+                                     workArea.Bottom - (int)Math.Round(Math.Min(workArea.Height, scale * _freeBottom)));
+            // Clamp the painted box before adding its transparent backing margin.
+            int pad = GuardPad;
+            Rectangle frame = Rectangle.Inflate(DesktopBounds(anchor, workArea, DetailWidth, DetailHeight), pad, pad);
+            if (_lastBounds != Rectangle.Empty && frame.Location != _lastBounds.Location) NotifyMotion();
+            if (frame != _lastBounds)
             {
-                string caption;
-                _t3Hwnd = FindT3Window(out _sampledRect, out caption);
-                _hasWindowSample = true;
-                if (caption != _lastWinTitle)
-                {
-                    _lastWinTitle = caption;
-                    PostToWeb(new { type = "winTitle", title = caption });
-                }
+                uint flags = NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOZORDER;
+                if (frame.Size != _lastBounds.Size) flags |= NativeMethods.SWP_NOCOPYBITS;
+                _lastBounds = frame;
+                NativeMethods.SetWindowPos(Handle, IntPtr.Zero, frame.X, frame.Y, frame.Width, frame.Height, flags);
             }
-            IntPtr t3Hwnd = _t3Hwnd;
-            NativeMethods.RECT t3Rect = _sampledRect;
-
-            if (_dockMode == "t3" && t3Hwnd != IntPtr.Zero)
-            {
-                if (NativeMethods.IsIconic(t3Hwnd))
-                {
-                    if (Visible) Hide();
-                    return;
-                }
-
-                bool ownerChanged = (_currentOwner != t3Hwnd);
-                if (ownerChanged)
-                {
-                    NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWLP_HWNDPARENT, t3Hwnd);
-                    _currentOwner = t3Hwnd;
-                }
-
-                if (_isTopMost)
-                {
-                    _isTopMost = false;
-                    NativeMethods.SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | NativeMethods.SWP_NOACTIVATE);
-                }
-
-                bool justShown = false;
-                if (!Visible)
-                {
-                    Show();
-                    justShown = true;
-                }
-
-                var bounds = Rectangle.FromLTRB(t3Rect.Left, t3Rect.Top, t3Rect.Right, t3Rect.Bottom);
-                var anchor = new Point(t3Rect.Right - ScaleDip(_offsetRight), t3Rect.Bottom - ScaleDip(_offsetBottom));
-                PlacePanel(anchor, Screen.FromRectangle(bounds).WorkingArea, IntPtr.Zero, ownerChanged || justShown);
-                return;
-            }
-
-            // Global mode or T3 desktop window absent: dock gracefully at primary screen bottom-right.
-            if (_currentOwner != IntPtr.Zero)
-            {
-                NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWLP_HWNDPARENT, IntPtr.Zero);
-                _currentOwner = IntPtr.Zero;
-            }
-
-            bool globalShown = false;
-            if (!Visible)
-            {
-                Show();
-                globalShown = true;
-            }
-
-            Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
-            var globalAnchor = new Point(workArea.Right - ScaleDip(_freeRight), workArea.Bottom - ScaleDip(_freeBottom));
-            bool needTopMost = !_isTopMost;
-            _isTopMost = true;
-            PlacePanel(globalAnchor, workArea, needTopMost ? new IntPtr(-1) : IntPtr.Zero, needTopMost || globalShown);
+            Rectangle visible = DesktopBounds(anchor, workArea, _panelWidth, _panelHeight);
+            visible.Offset(-frame.X, -frame.Y);
+            ClipToGlass(visible);
+            SyncBackdrop();
         }
     }
 
     internal static class Program
     {
+        private static string RuntimeMutexName(string runtimeRoot)
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] key = Encoding.UTF8.GetBytes(Path.GetFullPath(runtimeRoot).ToUpperInvariant());
+                return @"Local\T3GlassHud-" + BitConverter.ToString(sha.ComputeHash(key)).Replace("-", "");
+            }
+        }
+
         [STAThread]
         private static void Main(string[] args)
         {
@@ -1529,8 +1487,11 @@ namespace T3GlassHud
             {
             }
 
+            string profile = Environment.GetEnvironmentVariable("USERPROFILE")
+                ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string runtimeRoot = Path.Combine(profile, ".t3-glass-hud");
             bool createdNew;
-            using (Mutex mutex = new Mutex(true, @"Local\T3GlassHudSingleton", out createdNew))
+            using (Mutex mutex = new Mutex(true, RuntimeMutexName(runtimeRoot), out createdNew))
             {
                 if (!createdNew) return;
 
@@ -1543,10 +1504,6 @@ namespace T3GlassHud
                         break;
                     }
                 }
-
-                string profile = Environment.GetEnvironmentVariable("USERPROFILE")
-                    ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                string runtimeRoot = Path.Combine(profile, ".t3-glass-hud");
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);

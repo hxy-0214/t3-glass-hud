@@ -11,8 +11,10 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -352,10 +354,20 @@ class TelemetryUnitTests(unittest.TestCase):
                             json.dumps({"modelSelection":{"model":"gemini"}}), "antigravity"))
             hub.settings.update({"selected_thread": "other"})
             for caption in ("Glass / Test Main Thread", "Running: Test Main Thread - Glass",
-                            "Glass / Test Main Thread - T3 Code (Beta)"):
+                            "Glass / Test Main Thread - T3 Code (Beta)",
+                            "Glass / Test Main Thread - T3 Code (Nightly) v2.4.0",
+                            "Glass / Test Main Thread - T3 Code (Nightly) v0.1.13-nightly.20261125.5258"):
                 self.assertEqual(hub.snapshot(win_title=caption)["active"]["thread_id"], "t-main-1")
-            for caption in ("", "T3 Code (Beta)", "Different / Test Main Thread"):
+            for caption in ("", "T3 Code (Nightly)", "Different / Test Main Thread",
+                            "Different / Prefix: Test Main Thread - Glass",
+                            "Glass / Test Main Thread - T3 Code unrelated"):
                 self.assertIsNone(hub.snapshot(win_title=caption)["active"])
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("UPDATE orchestration_v2_projection_threads SET title='Test Main Thread' WHERE thread_id='other'")
+            # A running turn cannot disambiguate two openable threads with the same caption.
+            self.assertIsNone(hub.snapshot(win_title="Glass / Test Main Thread")["active"])
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("UPDATE orchestration_v2_projection_threads SET title='Background' WHERE thread_id='other'")
             agy = hub.snapshot(win_title="Glass / Background")
             self.assertIsNone(agy["primary_quota"])
             self.assertNotIn("threads", agy)
@@ -422,18 +434,32 @@ class TelemetryUnitTests(unittest.TestCase):
                 with opener.open(req, timeout=2) as resp:
                     self.assertEqual(json.load(resp)["active"]["activity_state"], "reasoning")
 
-                # Settings update round-trip.
+                # A saved desktop position and unrelated preferences survive the old dock configuration.
+                original = {"dock_mode": "t3", "offset_right": 77, "offset_bottom": 66,
+                            "free_right": 91, "free_bottom": 109, "warn_usage_pct": 87,
+                            "custom_context_limits": {"sample-model": 180000}, "another_preference": True}
+                hub.settings.path.write_text(json.dumps(original), encoding="utf-8")
+                migrated = hub.settings.get()
+                self.assertEqual((migrated["free_right"], migrated["free_bottom"]), (91, 109))
+                self.assertNotIn("dock_mode", migrated)
                 post_req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/settings",
-                    data=json.dumps({"offset_right": 54, "dock_mode": "global"}).encode("utf-8"),
+                    data=json.dumps({"free_right": 3000, "free_bottom": 54, "free_monitor": r"\\.\DISPLAY2"}).encode("utf-8"),
                     headers={"Content-Type": "application/json", "X-Hud-Token": token},
                     method="POST",
                 )
                 with opener.open(post_req, timeout=2) as resp:
                     post_res = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(post_res["ok"])
-                self.assertEqual(post_res["settings"]["offset_right"], 54)
-                self.assertEqual(post_res["settings"]["dock_mode"], "global")
+                reloaded = SettingsManager(hub.settings.runtime_root).get()
+                self.assertEqual(reloaded, post_res["settings"])
+                self.assertEqual((reloaded["free_right"], reloaded["free_bottom"]), (3000, 54))
+                self.assertEqual(reloaded["free_monitor"], r"\\.\DISPLAY2")
+                self.assertEqual(reloaded["warn_usage_pct"], 87)
+                self.assertEqual(reloaded["custom_context_limits"], {"sample-model": 180000})
+                stored = json.loads(hub.settings.path.read_text("utf-8"))
+                self.assertTrue(stored["another_preference"])
+                self.assertFalse({"dock_mode", "offset_right", "offset_bottom"} & stored.keys())
             finally:
                 shutdown_evt.set()
                 server.shutdown()
@@ -477,6 +503,25 @@ class TelemetryUnitTests(unittest.TestCase):
         self.assertIn("quotas", snap)
         self.assertLess(elapsed_ms, 500.0)
         self.assertIsInstance(_is_interactive_default_desktop(), bool)
+
+    def test_start_installs_bundle_over_old_running_host_on_crlf_checkout(self) -> None:
+        import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / server.HOST_CS.name
+            source.write_bytes(server.HOST_CS.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            exe = root / HOST_EXE.name
+            exe.write_bytes(b"older installed host")
+            with patch.multiple(server, HOST_CS=source, BIN_DIR=root, HOST_EXE=exe), \
+                 patch.object(server, "_stop_host_process") as stop:
+                self.assertEqual(build_host(replace_running=True), exe)
+                stop.assert_called_once_with()
+                with zipfile.ZipFile(server.HOST_BUNDLE) as bundle:
+                    self.assertEqual(exe.read_bytes(), bundle.read(exe.name))
+                stop.reset_mock()
+                self.assertEqual(build_host(replace_running=True), exe)
+                stop.assert_not_called()
 
     def test_current_model_throughput_and_thread_totals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

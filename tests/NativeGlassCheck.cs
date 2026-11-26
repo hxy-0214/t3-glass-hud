@@ -21,6 +21,10 @@ internal static class NativeGlassCheck
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flag);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint flag);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
     [DllImport("dwmapi.dll")] private static extern int DwmFlush();
@@ -28,6 +32,24 @@ internal static class NativeGlassCheck
     private static void Require(bool value, string failure)
     {
         if (!value) throw new Exception(failure);
+    }
+
+    private static void CheckSessionIdentity(Assembly host)
+    {
+        var selector = host.GetType("T3GlassHud.T3SessionWindow", true);
+        const BindingFlags methods = BindingFlags.Static | BindingFlags.NonPublic;
+        var classify = selector.GetMethod("ClassifyProcess", methods);
+        var browser = selector.GetMethod("ReadBrowserTitle", methods);
+        foreach (string name in new[] { "T3 Code", "T3 Code (Stable)", "T3 Code (Beta)", "T3 Code (Nightly)" })
+            Require(classify.Invoke(null, new object[] {name}).ToString() == "Desktop", "Desktop channel was missed.");
+        Require(classify.Invoke(null, new object[] {"T3 Code (Nightly) Helper"}).ToString() == "Other",
+                "A similarly named process cannot supply a desktop session.");
+        Require((string)browser.Invoke(null, new object[] {"Project / Thread - T3 Code (Nightly) v2.4.0 - Microsoft Edge"})
+                == "Project / Thread", "A T3 browser caption must retain its project and thread.");
+        Require((string)browser.Invoke(null, new object[] {"T3 Code — Mozilla Firefox"}) == "",
+                "Opening the T3 browser home page clears the selected session.");
+        Require(browser.Invoke(null, new object[] {"Project / Thread - T3 Code documentation - Microsoft Edge"}) == null,
+                "An application name inside an unrelated browser title cannot select a session.");
     }
 
     private static Rectangle HitBounds(Form window)
@@ -116,6 +138,15 @@ internal static class NativeGlassCheck
         Rectangle board = back.Bounds;
         int cell = dip(3), field = board.Width / 4;
         var backdrop = (Form)window.GetType().GetField("_backdrop", fields).GetValue(window);
+        foreach (Form layer in new[] {window, backdrop})
+        {
+            IntPtr owner = GetWindow(layer.Handle, 4);
+            uint ownerPid;
+            GetWindowThreadProcessId(owner, out ownerPid);
+            Require((owner == IntPtr.Zero || ownerPid == Process.GetCurrentProcess().Id)
+                    && (GetWindowLongPtr(layer.Handle, -20).ToInt64() & 8) != 0,
+                    layer.GetType().Name + " must be topmost and independent of other processes.");
+        }
         Require(backdrop.GetType().GetField("_composition", fields).GetValue(backdrop) != null,
                 "The packaged HUD must render through Windows.UI.Composition.");
         Func<int,Task> showBoard = async index => {
@@ -333,7 +364,7 @@ internal static class NativeGlassCheck
         var frame = new Rectangle(work.Left + work.Width/5, work.Top + work.Height/4, dip(352), dip(188));
         Func<int,int> unscale = value => (int)Math.Round(value*96.0/dpi);
         System.IO.File.WriteAllText(System.IO.Path.Combine(args[1], "settings.json"),
-            "{\"dock_mode\":\"global\",\"free_right\":" + unscale(work.Right-frame.Right) +
+            "{\"dock_mode\":\"t3\",\"offset_right\":700,\"offset_bottom\":800,\"free_right\":" + unscale(work.Right-frame.Right) +
             ",\"free_bottom\":" + unscale(work.Bottom-frame.Bottom) + "}");
         var board = frame;
         board.Inflate(cell*3, dip(54));
@@ -357,7 +388,9 @@ internal static class NativeGlassCheck
             back.Show();
             back.Refresh();
             DwmFlush();
-            Type type = Assembly.LoadFrom("T3GlassHud.exe").GetType("T3GlassHud.HudForm", true);
+            Assembly host = Assembly.LoadFrom("T3GlassHud.exe");
+            CheckSessionIdentity(host);
+            Type type = host.GetType("T3GlassHud.HudForm", true);
             using (var window = (Form)Activator.CreateInstance(type, new object[] { args[0], args[1] }))
             using (var probe = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--hit") {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true

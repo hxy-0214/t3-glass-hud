@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import errno
 from contextlib import contextmanager
+import csv
 import ctypes
 import ctypes.wintypes
 import io
@@ -28,7 +29,7 @@ from typing import Any
 
 from telemetry import RUNTIME_ROOT, SettingsManager, T3TelemetryHub
 
-HUD_VERSION = "1.9.1"
+HUD_VERSION = "1.10.0"
 APP_DIR = Path(__file__).resolve().parent
 WEB_DIR = APP_DIR / "web"
 HOST_CS = APP_DIR / "host" / "T3GlassHud.cs"
@@ -38,7 +39,7 @@ SERVER_INFO_FILE = RUNTIME_ROOT / "server.json"
 CSC_PATH = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 
 HOST_BUNDLE = APP_DIR / "host/T3GlassHud-win-x64.zip"
-HOST_BUNDLE_SHA256 = "257225e13f2294f00601c867711c9650ba6d5ba462ab46235b77f9d4f40bb551"
+HOST_BUNDLE_SHA256 = "de3b815651735750561ea57ee85553a08c86ad195c6e733720165284258dccc5"
 
 NUGET_WEBVIEW2_INDEX = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/index.json"
 NUGET_WEBVIEW2_NUPKG = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/{ver}/microsoft.web.webview2.{ver}.nupkg"
@@ -160,7 +161,7 @@ def _ensure_webview2_assemblies() -> None:
             os.replace(tmp, dst_path)
 
 
-def bundled_host() -> Path | None:
+def bundled_host(*, replace_running: bool = False) -> Path | None:
     if not HOST_BUNDLE.is_file():
         return None
     data = HOST_BUNDLE.read_bytes()
@@ -168,17 +169,26 @@ def bundled_host() -> Path | None:
         raise RuntimeError("挂件启动包尚未同步完整。请等云盘完成同步后重试。")
     with zipfile.ZipFile(io.BytesIO(data)) as package:
         manifest = json.loads(package.read("manifest.json"))
-        if manifest["source_sha256"] != hashlib.sha256(HOST_CS.read_bytes()).hexdigest():
+        source = HOST_CS.read_bytes().replace(b"\r\n", b"\n")
+        if manifest["source_sha256"] != hashlib.sha256(source).hexdigest():
             return None
         target = BIN_DIR
         target.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=target) as staging:
-            for name in (*REQUIRED_WEBVIEW2_FILES, "LICENSE.txt", "NOTICE.txt", HOST_EXE.name):
-                dest = target / name
-                content = package.read(name)
-                if dest.is_file() and dest.read_bytes() == content:
+        updates = {}
+        loaded_files_changed = False
+        for name in (*REQUIRED_WEBVIEW2_FILES, "LICENSE.txt", "NOTICE.txt", HOST_EXE.name):
+            dest = target / name
+            content = package.read(name)
+            if dest.is_file():
+                if dest.read_bytes() == content:
                     continue
-                pending = Path(staging, name)
+                loaded_files_changed |= dest.suffix in (".dll", ".exe")
+            updates[dest] = content
+        if replace_running and loaded_files_changed:
+            _stop_host_process()
+        with tempfile.TemporaryDirectory(dir=target) as staging:
+            for dest, content in updates.items():
+                pending = Path(staging, dest.name)
                 pending.write_bytes(content)
                 try:
                     os.replace(pending, dest)
@@ -188,16 +198,12 @@ def bundled_host() -> Path | None:
     return HOST_EXE
 
 
-def build_host(*, force: bool = False) -> Path:
+def build_host(*, force: bool = False, replace_running: bool = False) -> Path:
     """Use the matching Windows build, or compile the current developer source."""
     if not HOST_CS.is_file():
         raise FileNotFoundError(f"Missing host source file: {HOST_CS}")
     if not force:
-        if (HOST_EXE.is_file() and HOST_EXE.stat().st_mtime_ns >= HOST_CS.stat().st_mtime_ns
-                and all((BIN_DIR / name).is_file() for name in REQUIRED_WEBVIEW2_FILES)
-                and _is_host_running()):
-            return HOST_EXE
-        installed = bundled_host()
+        installed = bundled_host(replace_running=replace_running)
         if installed is not None:
             return installed
     if not CSC_PATH.is_file():
@@ -254,28 +260,59 @@ def build_host(*, force: bool = False) -> Path:
     return HOST_EXE
 
 
-def _is_host_running() -> bool:
+def _host_pids(exe: Path | None = None) -> list[int]:
     if os.name != "nt":
-        return False
+        return []
+    exe = exe or HOST_EXE
     proc = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq T3GlassHud.exe", "/NH"],
+        ["tasklist", "/FI", f"IMAGENAME eq {exe.name}", "/FO", "CSV", "/NH"],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         check=False,
     )
-    return "T3GlassHud.exe" in proc.stdout
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    win = ctypes.wintypes
+    kernel.OpenProcess.argtypes = (win.DWORD, win.BOOL, win.DWORD)
+    kernel.OpenProcess.restype = win.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = (win.HANDLE, win.DWORD, win.LPWSTR, ctypes.POINTER(win.DWORD))
+    kernel.QueryFullProcessImageNameW.restype = win.BOOL
+    kernel.CloseHandle.argtypes = (win.HANDLE,)
+    target = os.path.normcase(exe.resolve())
+    matches = []
+    for row in csv.reader(proc.stdout.splitlines()):
+        if len(row) < 2 or row[0].casefold() != exe.name.casefold() or not row[1].isdigit():
+            continue
+        pid = int(row[1])
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            try:
+                path = ctypes.create_unicode_buffer(32768)
+                size = win.DWORD(len(path))
+                if kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+                    if os.path.normcase(path.value) == target:
+                        matches.append(pid)
+            finally:
+                kernel.CloseHandle(handle)
+    return matches
 
 
-def _stop_host_process() -> bool:
-    if os.name != "nt" or not _is_host_running():
+def _is_host_running() -> bool:
+    return bool(_host_pids())
+
+
+def _stop_host_process(exe: Path | None = None) -> bool:
+    pids = _host_pids(exe)
+    if not pids:
         return False
-    subprocess.run(
-        ["taskkill", "/IM", "T3GlassHud.exe", "/F"],
+    result = subprocess.run(
+        ["taskkill", "/F", *(arg for pid in pids for arg in ("/PID", str(pid)))],
         capture_output=True,
         check=False,
     )
+    if result.returncode and _host_pids(exe):
+        raise RuntimeError("无法退出正在运行的挂件。")
     return True
 
 
@@ -531,6 +568,7 @@ def start_all(*, no_host: bool = False) -> dict[str, Any]:
 def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
     old_info = _read_server_info()
     health = _service_health(old_info)
+    previous_exe = HOST_EXE
     if not health and "LOCALAPPDATA" in os.environ:
         local = Path(os.environ["LOCALAPPDATA"])
         legacy = [local / "T3GlassHud", *(local / "Packages").glob(
@@ -547,22 +585,24 @@ def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
             previous_health = _service_health(previous)
             if previous_health and previous_health.get("version") != HUD_VERSION:
                 old_info, health = previous, previous_health
+                previous_exe = root / "bin" / HOST_EXE.name
                 break
     old_port = int(old_info.get("port") or 0)
-    was_healthy = bool(health)
     if health and health.get("pid") == old_info.get("pid") and health.get("version") != HUD_VERSION:
         _http_json(f"http://127.0.0.1:{old_port}/api/shutdown", method="POST",
                    headers={"X-Hud-Token": old_info["token"]}, body={})
-        if not no_host:
-            _stop_host_process()
+        if not no_host and previous_exe != HOST_EXE:
+            _stop_host_process(previous_exe)
         for _ in range(40):
             if not _probe_health(old_port):
                 break
             time.sleep(.1)
         else:
             raise RuntimeError("旧挂件仍在退出，请稍后重试。")
-        was_healthy = False
-    exe = build_host(force=False)
+        health = None
+    if not health and not no_host:
+        _stop_host_process()
+    exe = build_host(replace_running=not no_host)
     info = _ensure_server_running()
     url = f"http://127.0.0.1:{info['port']}/?token={info['token']}"
 
@@ -571,9 +611,6 @@ def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
         if not _is_interactive_default_desktop():
             skipped_non_default = True
         else:
-            if _is_host_running() and not was_healthy:
-                _stop_host_process()
-                time.sleep(0.25)
             if not _is_host_running():
                 flags = subprocess.DETACHED_PROCESS if os.name == "nt" else 0
                 subprocess.Popen(

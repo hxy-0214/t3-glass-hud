@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -24,6 +25,10 @@ RUNTIME_ROOT = Path.home() / ".t3-glass-hud"
 _T3_HOME = Path(os.environ.get("T3CODE_HOME", str(Path.home() / ".t3")))
 _CODEX_HOME = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
 _VALID_CONV_ID_RE = re.compile(r"^[0-9a-zA-Z_-]{8,128}$")
+_T3_PRODUCT_TITLE = r"T3 Code(?: \((?:Stable|Beta|Nightly)\))?(?:\s+v?\d+(?:\.\d+)*(?:-[\w.-]+)?(?:\+[\w.-]+)?)?"
+_T3_HOME_TITLE = re.compile(_T3_PRODUCT_TITLE, re.I)
+_T3_WEB_SUFFIX = re.compile(r"\s*[-—–·]\s*" + _T3_PRODUCT_TITLE + r"$", re.I)
+_T3_ACCESSIBLE_CAPTION = re.compile(r"^[^:：/]+(?::\s+|：\s*)(.+)$")
 
 _KNOWN_MODEL_NAMES: dict[str, str] = {
     "gemini-flash-worker-agy": "Flash",
@@ -88,11 +93,9 @@ def _extract_effort(options: Any) -> str | None:
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "dock_mode": "t3",
-    "offset_right": 28,
-    "offset_bottom": 22,
     "free_right": 28,
     "free_bottom": 64,
+    "free_monitor": "",
     "warn_usage_pct": 80,
     "custom_context_limits": {},
 }
@@ -162,22 +165,23 @@ class SettingsManager:
         self.path = self.runtime_root / "settings.json"
         self._lock = threading.RLock()
         self._cache: dict[str, Any] = dict(DEFAULT_SETTINGS)
+        self._stored: dict[str, Any] = {}
         self._mtime_ns: int = -1
         self._load_unlocked()
 
     def _sanitize(self, raw: dict[str, Any]) -> dict[str, Any]:
         out = dict(DEFAULT_SETTINGS)
-        if raw.get("dock_mode") in ("t3", "global"):
-            out["dock_mode"] = raw["dock_mode"]
         for key, lo, hi in (
-            ("offset_right", -200, 1600),
-            ("offset_bottom", -200, 1200),
-            ("free_right", 0, 2400),
-            ("free_bottom", 0, 1600),
+            ("free_right", 0, 2**31 - 1),
+            ("free_bottom", 0, 2**31 - 1),
             ("warn_usage_pct", 50, 98),
         ):
-            if isinstance(raw.get(key), (int, float)):
-                out[key] = max(lo, min(hi, int(round(raw[key]))))
+            value = raw.get(key)
+            if type(value) in (int, float) and (isinstance(value, int) or math.isfinite(value)):
+                out[key] = round(max(lo, min(hi, value)))
+        monitor = raw.get("free_monitor")
+        if isinstance(monitor, str):
+            out["free_monitor"] = monitor
         limits = raw.get("custom_context_limits")
         if isinstance(limits, dict):
             clean_limits: dict[str, int] = {}
@@ -197,6 +201,7 @@ class SettingsManager:
             data = json.loads(self.path.read_text("utf-8"))
             if isinstance(data, dict):
                 self._cache = self._sanitize(data)
+                self._stored = data
                 self._mtime_ns = st.st_mtime_ns
         except (OSError, ValueError):
             pass
@@ -215,7 +220,7 @@ class SettingsManager:
             self._load_unlocked()
             merged = dict(self._cache)
             merged["custom_context_limits"] = dict(self._cache.get("custom_context_limits", {}))
-            for k in ("dock_mode", "offset_right", "offset_bottom", "free_right", "free_bottom", "warn_usage_pct"):
+            for k in ("free_right", "free_bottom", "free_monitor", "warn_usage_pct"):
                 if k in patch:
                     merged[k] = patch[k]
             if isinstance(patch.get("custom_context_limit"), dict):
@@ -227,6 +232,9 @@ class SettingsManager:
                     elif isinstance(val, (int, float)) and 4096 <= int(val) <= 10_000_000:
                         merged["custom_context_limits"][target] = int(val)
             sanitized = self._sanitize(merged)
+            stored = {**self._stored, **sanitized}
+            for key in ("dock_mode", "offset_right", "offset_bottom"):
+                stored.pop(key, None)
             self.runtime_root.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 mode="w",
@@ -235,10 +243,11 @@ class SettingsManager:
                 delete=False,
                 suffix=".tmp",
             ) as fh:
-                json.dump(sanitized, fh, ensure_ascii=False, indent=2)
+                json.dump(stored, fh, ensure_ascii=False, indent=2)
                 tmp_path = Path(fh.name)
             os.replace(tmp_path, self.path)
             self._cache = sanitized
+            self._stored = stored
             try:
                 self._mtime_ns = self.path.stat().st_mtime_ns
             except OSError:
@@ -775,49 +784,39 @@ class T3TelemetryHub:
             return self._catalog_cache.get(base) or _KNOWN_MODEL_NAMES.get(base) or raw
         return raw
 
-    def _active_thread(self, caption: str, details: bool) -> dict[str, Any] | None:
-        if not caption or not self.state_db_path.is_file():
+    def _active_thread(self, caption: str) -> dict[str, Any] | None:
+        caption = caption.strip()
+        if not caption or _T3_HOME_TITLE.fullmatch(caption) or not self.state_db_path.is_file():
             return None
         # The desktop renders "project / title". Screen-reader mode uses
-        # "status: title - project"; the web client adds the application name.
-        bare = re.sub(r"\s*[-—–·]\s*T3 Code(?: \(Beta\))?(?:\s+v?[0-9.]+)?$", "", caption.strip(), flags=re.I)
-        captions = [bare]
-        for sep in (": ", "："):
-            head, found, tail = bare.partition(sep)
-            if found and tail.strip():
-                captions.append(tail.strip())
+        # "status: title - project". Also accept a web caption with its application suffix.
+        bare = _T3_WEB_SUFFIX.sub("", caption)
+        captions = (caption,) if bare == caption else (caption, bare)
         try:
             with closing(sqlite3.connect(self.state_db_path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
                 candidates = db.execute("""
-                    SELECT t.thread_id, t.title, p.title,
-                           (SELECT r2.status FROM orchestration_v2_projection_runs AS r2
-                            WHERE r2.thread_id = t.thread_id ORDER BY r2.ordinal DESC LIMIT 1)
+                    SELECT t.thread_id, trim(t.title), trim(p.title)
                     FROM orchestration_v2_projection_threads AS t
                     LEFT JOIN projection_projects AS p ON p.project_id = t.project_id
                     WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-                      AND t.title != '' AND instr(?, trim(t.title)) > 0
-                """, (bare,)).fetchall()
-                matches = []
+                      AND trim(t.title) != '' AND instr(?, trim(t.title)) > 0
+                """, (caption,)).fetchall()
+                matches = set()
                 for cap in captions:
-                    if not cap:
+                    if not cap or _T3_HOME_TITLE.fullmatch(cap):
                         continue
-                    exact, titled = [], []
-                    for thread_id, title, project, r_status in candidates:
-                        title, project = title.strip(), (project or "").strip()
-                        if project and cap in (f"{project} / {title}", f"{title} - {project}", f"{project} · {title}"):
-                            exact.append((thread_id, r_status))
-                        elif title == cap:
-                            titled.append((thread_id, r_status))
-                    pool = exact or titled
-                    if pool:
-                        if len(pool) == 1:
-                            matches = [pool[0][0]]
-                        else:
-                            running_pool = [tid for tid, st in pool if st == "running"]
-                            matches = running_pool if len(running_pool) == 1 else [tid for tid, _ in pool]
-                        break
+                    accessible = _T3_ACCESSIBLE_CAPTION.fullmatch(cap)
+                    spoken = accessible[1].strip() if accessible else None
+                    matches.update(
+                        tid for tid, title, project in candidates
+                        if title == cap or (project and (
+                            cap in (f"{project} / {title}", f"{title} - {project}", f"{project} · {title}")
+                            or spoken == f"{title} - {project}"
+                        ))
+                    )
                 if len(matches) != 1:
                     return None
+                thread_id, = matches
                 row = db.execute("""
                     SELECT t.title, t.provider_instance_id, t.default_provider,
                            json_extract(t.payload_json,'$.modelSelection.model'),
@@ -840,8 +839,8 @@ class T3TelemetryHub:
                     LEFT JOIN orchestration_v2_projection_runs AS r ON r.run_id=(
                         SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id
                         ORDER BY ordinal DESC LIMIT 1)
-                    WHERE t.thread_id=?
-                """, (matches[0],)).fetchone()
+                    WHERE t.thread_id=? AND t.deleted_at IS NULL AND t.archived_at IS NULL
+                """, (thread_id,)).fetchone()
                 if row is None:
                     return None
                 (title, instance, default, model, thread_opts_raw, driver, native_id, used, maximum, status,
@@ -856,7 +855,7 @@ class T3TelemetryHub:
                 try:
                     s_row = db.execute(
                         "SELECT json_extract(payload_json,'$.model') FROM orchestration_v2_projection_provider_sessions WHERE thread_id=? ORDER BY updated_at DESC LIMIT 1",
-                        (matches[0],),
+                        (thread_id,),
                     ).fetchone()
                     if s_row and s_row[0]:
                         session_model = str(s_row[0])
@@ -864,14 +863,14 @@ class T3TelemetryHub:
                     pass
                 context_at = None
                 if driver == "codex" and provider_thread_id:
-                    sample = self._codex_turn_usage(db, matches[0], provider_thread_id)
+                    sample = self._codex_turn_usage(db, thread_id, provider_thread_id)
                     if sample:
                         used, turn_max, stamp = sample
                         maximum = turn_max or maximum
                         context_at = parse_iso_timestamp(stamp)
                 turns = None
                 if driver == "antigravity" and provider_thread_id:
-                    turns = self._reported_turns(db, matches[0], provider_thread_id)
+                    turns = self._reported_turns(db, thread_id, provider_thread_id)
                 stream_row = None
                 activity_state = "working" if running else "idle"
                 if running and provider_thread_id:
@@ -884,7 +883,7 @@ class T3TelemetryHub:
                             FROM orchestration_v2_projection_turn_items
                             WHERE run_id=? AND thread_id=? AND provider_thread_id=?
                             ORDER BY ordinal DESC LIMIT 1
-                        """, (run_id, matches[0], provider_thread_id)).fetchone()
+                        """, (run_id, thread_id, provider_thread_id)).fetchone()
                         if item and item[5] == "running":
                             if item[4] == "reasoning":
                                 activity_state = "reasoning"
@@ -904,10 +903,10 @@ class T3TelemetryHub:
             run_options = json.loads(run_opts_raw) if isinstance(run_opts_raw, str) else run_opts_raw
         except ValueError:
             run_options = None
-        if not native_id and matches[0].startswith("import:"):
-            native_id = matches[0].split(":", 2)[-1]
+        if not native_id and thread_id.startswith("import:"):
+            native_id = thread_id.split(":", 2)[-1]
         return dict(
-            thread_id=matches[0], title=title, provider=driver, instance=instance,
+            thread_id=thread_id, title=title, provider=driver, instance=instance,
             model=model, run_model=run_model, exec_model=exec_model, rep_model=rep_model,
             session_model=session_model, thread_options=thread_options, run_options=run_options,
             native_id=native_id, used=used, maximum=maximum, context_at=context_at,
@@ -1025,7 +1024,7 @@ class T3TelemetryHub:
     def _snapshot(self, win_title, details):
         settings = self.settings.get()
         now = time.time()
-        active = self._active_thread(win_title or "", details)
+        active = self._active_thread(win_title or "")
         if active is None:
             self._live_text.clear()
             weekly = self._weekly(None, [], "", now) if details else None
