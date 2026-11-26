@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import errno
 from contextlib import contextmanager
-import csv
 import ctypes
 import ctypes.wintypes
 import io
@@ -27,15 +26,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import t3_connect
+import t3_lifecycle as lifecycle
 from telemetry import RUNTIME_ROOT, SettingsManager, T3TelemetryHub
 
-HUD_VERSION = "1.10.0"
+HUD_VERSION = "1.11.0"
 APP_DIR = Path(__file__).resolve().parent
 WEB_DIR = APP_DIR / "web"
 HOST_CS = APP_DIR / "host" / "T3GlassHud.cs"
 BIN_DIR = RUNTIME_ROOT / "bin"
 HOST_EXE = BIN_DIR / "T3GlassHud.exe"
 SERVER_INFO_FILE = RUNTIME_ROOT / "server.json"
+CONNECT_FILE = RUNTIME_ROOT / "t3-connect.json"
 CSC_PATH = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 
 HOST_BUNDLE = APP_DIR / "host/T3GlassHud-win-x64.zip"
@@ -260,63 +262,38 @@ def build_host(*, force: bool = False, replace_running: bool = False) -> Path:
     return HOST_EXE
 
 
-def _host_pids(exe: Path | None = None) -> list[int]:
-    if os.name != "nt":
-        return []
-    exe = exe or HOST_EXE
-    proc = subprocess.run(
-        ["tasklist", "/FI", f"IMAGENAME eq {exe.name}", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    win = ctypes.wintypes
-    kernel.OpenProcess.argtypes = (win.DWORD, win.BOOL, win.DWORD)
-    kernel.OpenProcess.restype = win.HANDLE
-    kernel.QueryFullProcessImageNameW.argtypes = (win.HANDLE, win.DWORD, win.LPWSTR, ctypes.POINTER(win.DWORD))
-    kernel.QueryFullProcessImageNameW.restype = win.BOOL
-    kernel.CloseHandle.argtypes = (win.HANDLE,)
-    target = os.path.normcase(exe.resolve())
-    matches = []
-    for row in csv.reader(proc.stdout.splitlines()):
-        if len(row) < 2 or row[0].casefold() != exe.name.casefold() or not row[1].isdigit():
-            continue
-        pid = int(row[1])
-        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if handle:
-            try:
-                path = ctypes.create_unicode_buffer(32768)
-                size = win.DWORD(len(path))
-                if kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
-                    if os.path.normcase(path.value) == target:
-                        matches.append(pid)
-            finally:
-                kernel.CloseHandle(handle)
-    return matches
-
-
 def _is_host_running() -> bool:
-    return bool(_host_pids())
+    return bool(lifecycle.host_instances(HOST_EXE))
 
 
 def _stop_host_process(exe: Path | None = None) -> bool:
-    pids = _host_pids(exe)
-    if not pids:
-        return False
-    result = subprocess.run(
-        ["taskkill", "/F", *(arg for pid in pids for arg in ("/PID", str(pid)))],
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode and _host_pids(exe):
-        raise RuntimeError("无法退出正在运行的挂件。")
-    return True
+    exe = exe or HOST_EXE
+    stopped = False
+    for ref in lifecycle.host_instances(exe):
+        if lifecycle.close_host(exe, ref):
+            stopped = True
+        elif lifecycle.process_identity(ref[0]) == ref:
+            raise RuntimeError("无法退出正在运行的挂件。")
+    return stopped
 
 
-def make_handler(hub: T3TelemetryHub, token: str, shutdown_event: threading.Event):
+def _snapshot_for_selection(hub, connect, win_title, details, environment, thread_id):
+    selection = t3_connect.Selection(win_title or "", environment, thread_id) if (
+        win_title is not None or environment or thread_id) else None
+    view = connect.view(selection) if connect else None
+    if view is None:
+        return hub.snapshot(win_title=win_title, details=details)
+    if view.local_thread:
+        snapshot = hub.snapshot(win_title=win_title, details=details, thread_id=view.local_thread)
+        snapshot["connect_state"] = view.state
+        return snapshot
+    snapshot = hub.snapshot(win_title="", details=False)
+    snapshot.update(active=view.active, connect_state=view.state)
+    return snapshot
+
+
+def make_handler(hub: T3TelemetryHub, token: str, shutdown_event: threading.Event,
+                 connect: t3_connect.ConnectPoller | None = None):
     class HudRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -398,7 +375,9 @@ def make_handler(hub: T3TelemetryHub, token: str, shutdown_event: threading.Even
                     return
                 win_title = (qs.get("win_title") or [None])[0]
                 details = (qs.get("details") or ["1"])[0] != "0"
-                snap = hub.snapshot(win_title=win_title, details=details)
+                environment = (qs.get("environment_id") or [None])[0]
+                thread_id = (qs.get("thread_id") or [None])[0]
+                snap = _snapshot_for_selection(hub, connect, win_title, details, environment, thread_id)
                 self._send_json(200, snap)
                 return
 
@@ -450,10 +429,14 @@ def create_http_server(
     *,
     port: int = 0,
     token: str | None = None,
+    connect_path: Path | None = None,
 ) -> tuple[ThreadingHTTPServer, str, threading.Event]:
     tok = token or secrets.token_urlsafe(24)
     shutdown_event = threading.Event()
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(hub, tok, shutdown_event))
+    connect = (t3_connect.ConnectPoller(connect_path, hub, shutdown_event,
+                                       config_lock=lambda: _runtime_lock("launcher.lock", wait=True))
+               if connect_path else None)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(hub, tok, shutdown_event, connect))
     return server, tok, shutdown_event
 
 
@@ -484,7 +467,7 @@ def _serve_owned() -> None:
     if _service_health(_read_server_info()):
         return
     hub = T3TelemetryHub(settings=SettingsManager(RUNTIME_ROOT))
-    server, token, shutdown_event = create_http_server(hub)
+    server, token, shutdown_event = create_http_server(hub, connect_path=CONNECT_FILE)
     actual_port = int(server.server_address[1])
     _write_server_info(
         {
@@ -503,16 +486,17 @@ def _serve_owned() -> None:
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
+        shutdown_event.set()
         server.server_close()
         cur = _read_server_info()
         if cur.get("pid") == os.getpid():
             SERVER_INFO_FILE.unlink(missing_ok=True)
 
 
-def _ensure_server_running() -> dict[str, Any]:
+def _ensure_server_running() -> tuple[dict[str, Any], bool]:
     info = _read_server_info()
     if _service_health(info):
-        return info
+        return info, False
 
     python_exe = Path(sys.executable)
     if not python_exe.is_file():
@@ -524,7 +508,7 @@ def _ensure_server_running() -> dict[str, Any]:
     flags = 0
     if os.name == "nt":
         flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
-    subprocess.Popen(
+    child = subprocess.Popen(
         [runner, "-B", "-X", "utf8", str(Path(__file__).resolve()), "serve"],
         cwd=str(APP_DIR),
         creationflags=flags,
@@ -538,7 +522,7 @@ def _ensure_server_running() -> dict[str, Any]:
         time.sleep(0.2)
         info = _read_server_info()
         if _service_health(info):
-            return info
+            return info, info.get("pid") == child.pid
     raise RuntimeError("Telemetry HTTP service failed to start within 8s.")
 
 
@@ -562,10 +546,24 @@ def _is_interactive_default_desktop() -> bool:
 
 def start_all(*, no_host: bool = False) -> dict[str, Any]:
     with _runtime_lock("launcher.lock", wait=True):
-        return _start_or_upgrade(no_host)
+        result = _start_or_upgrade(no_host)
+        if lifecycle.registered_command():
+            path = _binding_session_path()
+            state = lifecycle.BindingSession.read(path)
+            state.service = None
+            if not no_host:
+                state.observe(lifecycle.t3_instances(state.t3))
+                state.handled = bool(state.t3) and result["host_running"]
+                state.host = None
+            state.write(path)
+            try:
+                lifecycle.install(APP_DIR, RUNTIME_ROOT, launch=False)
+            except (OSError, RuntimeError) as exc:
+                result["binding_refresh_error"] = str(exc)
+        return result
 
 
-def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
+def _start_or_upgrade(no_host: bool, binding: lifecycle.BindingSession | None = None) -> dict[str, Any]:
     old_info = _read_server_info()
     health = _service_health(old_info)
     previous_exe = HOST_EXE
@@ -587,6 +585,7 @@ def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
                 old_info, health = previous, previous_health
                 previous_exe = root / "bin" / HOST_EXE.name
                 break
+    had_service = bool(health)
     old_port = int(old_info.get("port") or 0)
     if health and health.get("pid") == old_info.get("pid") and health.get("version") != HUD_VERSION:
         _http_json(f"http://127.0.0.1:{old_port}/api/shutdown", method="POST",
@@ -603,7 +602,9 @@ def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
     if not health and not no_host:
         _stop_host_process()
     exe = build_host(replace_running=not no_host)
-    info = _ensure_server_running()
+    info, started_service = _ensure_server_running()
+    if binding is not None and started_service and not had_service:
+        binding.service = lifecycle.process_identity(info["pid"])
     url = f"http://127.0.0.1:{info['port']}/?token={info['token']}"
 
     skipped_non_default = False
@@ -613,7 +614,7 @@ def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
         else:
             if not _is_host_running():
                 flags = subprocess.DETACHED_PROCESS if os.name == "nt" else 0
-                subprocess.Popen(
+                child = subprocess.Popen(
                     [str(exe)],
                     cwd=str(exe.parent),
                     creationflags=flags,
@@ -622,6 +623,8 @@ def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
                     stderr=subprocess.DEVNULL,
                     close_fds=True,
                 )
+                if binding is not None:
+                    binding.host = lifecycle.process_identity(child.pid)
     return {
         "exe": str(exe),
         "server": info,
@@ -633,16 +636,25 @@ def _start_or_upgrade(no_host: bool) -> dict[str, Any]:
 
 def stop_all() -> dict[str, Any]:
     with _runtime_lock("launcher.lock", wait=True):
+        if lifecycle.registered_command():
+            path = _binding_session_path()
+            state = lifecycle.BindingSession.read(path)
+            state.observe(lifecycle.t3_instances(state.t3))
+            state.handled = bool(state.t3)
+            state.write(path)
         return _stop_current()
 
 
 def _stop_current() -> dict[str, Any]:
     host_stopped = _stop_host_process()
-    info = _read_server_info()
+    server_stopped = _request_shutdown(_read_server_info())
+    return {"host_stopped": host_stopped, "server_stopped": server_stopped}
+
+
+def _request_shutdown(info: dict[str, Any]) -> bool:
     port = int(info.get("port") or 0)
     token = str(info.get("token") or "")
-    server_stopped = False
-    if port and token and _probe_health(port):
+    if port and token and _service_health(info):
         try:
             _http_json(
                 f"http://127.0.0.1:{port}/api/shutdown",
@@ -651,10 +663,99 @@ def _stop_current() -> dict[str, Any]:
                 body={},
                 timeout=2.0,
             )
-            server_stopped = True
+            return True
         except (OSError, ValueError, urllib.error.URLError):
             pass
-    return {"host_stopped": host_stopped, "server_stopped": server_stopped}
+    return False
+
+
+def _binding_session_path() -> Path:
+    return RUNTIME_ROOT / f"t3-session-{lifecycle.desktop_session()}.json"
+
+
+def _retire_bound_hud(state: lifecycle.BindingSession) -> None:
+    if state.host:
+        if state.host in lifecycle.host_instances(HOST_EXE) and not lifecycle.close_host(HOST_EXE, state.host):
+            if lifecycle.process_identity(state.host[0]) == state.host:
+                raise RuntimeError("随 T3 启动的挂件仍在退出。")
+        state.host = None
+    if state.service:
+        info = _read_server_info()
+        if (not _is_host_running() and info.get("pid") == state.service[0]
+                and lifecycle.process_identity(info["pid"]) == state.service):
+            _request_shutdown(info)
+            for _ in range(20):
+                if lifecycle.process_identity(info["pid"]) != state.service:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("随 T3 启动的遥测服务仍在退出。")
+        state.service = None
+
+
+def _binding_tick(state: lifecycle.BindingSession) -> None:
+    state.observe(lifecycle.t3_instances(state.t3))
+    if not state.t3:
+        _retire_bound_hud(state)
+    elif not state.handled:
+        state.handled = _is_host_running() or _start_or_upgrade(False, state)["host_running"]
+
+
+def _upgrade_bound_install(state: lifecycle.BindingSession) -> None:
+    health = _service_health(_read_server_info())
+    if not health or health.get("version") == HUD_VERSION:
+        return
+    hosts = lifecycle.host_instances(HOST_EXE)
+    owned_service = state.service is not None and state.service == lifecycle.process_identity(health["pid"])
+    result = _start_or_upgrade(not hosts, state if state.host in hosts else None)
+    if owned_service:
+        state.service = lifecycle.process_identity(result["server"]["pid"])
+
+
+def _watch_t3() -> None:
+    if not _is_interactive_default_desktop():
+        return
+    path = _binding_session_path()
+    with _runtime_lock(f"watch-{APP_DIR.name}-{lifecycle.desktop_session()}.lock", wait=False) as owner:
+        if not owner:
+            return
+        error_file = RUNTIME_ROOT / "binding-error.log"
+        first_tick = True
+        while True:
+            delay = 2.0
+            try:
+                with _runtime_lock("launcher.lock", wait=True):
+                    if not lifecycle.is_registered_app(APP_DIR):
+                        return
+                    state = lifecycle.BindingSession.read(path)
+                    try:
+                        if first_tick:
+                            _upgrade_bound_install(state)
+                            first_tick = False
+                        _binding_tick(state)
+                    finally:
+                        state.write(path)
+                error_file.unlink(missing_ok=True)
+            except (OSError, RuntimeError) as exc:
+                error_file.write_text(str(exc), encoding="utf-8")
+                delay = 8.0
+            time.sleep(delay)
+
+
+def _bind_t3() -> Path:
+    with _runtime_lock("launcher.lock", wait=True):
+        return lifecycle.install(APP_DIR, RUNTIME_ROOT, launch=True)
+
+
+def _unbind_t3() -> bool:
+    with _runtime_lock("launcher.lock", wait=True):
+        removed = lifecycle.unregister()
+        path = _binding_session_path()
+        if path.is_file():
+            state = lifecycle.BindingSession.read(path)
+            state.host = state.service = None
+            state.write(path)
+        return removed
 
 
 def status_report() -> dict[str, Any]:
@@ -682,6 +783,7 @@ def status_report() -> dict[str, Any]:
         "host_running": _is_host_running(),
         "snapshot": {
             "active": snap.get("active"),
+            "connect_state": snap.get("connect_state"),
             "primary_quota": snap.get("primary_quota"),
             "quotas": snap.get("quotas"),
         },
@@ -698,6 +800,17 @@ def main(argv: list[str] | None = None) -> int:
     start_p.add_argument("--no-host", action="store_true")
     sub.add_parser("stop", help="Stop HUD host and telemetry server")
     sub.add_parser("status", help="Show service health, build status, and snapshot summary")
+    sub.add_parser("bind", help="Start the HUD with T3 Code for the current Windows user")
+    sub.add_parser("unbind", help="Remove the current user's T3 startup binding")
+    sub.add_parser("watch-t3", help="Run the installed desktop process watcher")
+    connect_p = sub.add_parser("connect", help="Configure a remote T3 Connect environment with a read-only token on stdin")
+    connect_p.add_argument("--environment", required=True, help="Expected UUID of the remote T3 environment")
+    connect_p.add_argument("--url", required=True, help="Existing HTTPS origin of the remote T3 Connect environment")
+    connect_p.add_argument("--source", choices=t3_connect.SOURCES, default="auto")
+    connect_p.add_argument("--pairing-stdin", action="store_true", help="Read a T3 pairing code instead of a bearer token")
+    source_p = sub.add_parser("connect-source", help="Choose a default source for title-based T3 thread detection")
+    source_p.add_argument("source", choices=t3_connect.SOURCES)
+    sub.add_parser("disconnect", help="Remove this Windows user's T3 Connect authorization from the HUD")
 
     args = parser.parse_args(argv)
     if args.command == "build":
@@ -717,6 +830,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if res.get("skipped_non_default_desktop"):
             safe["skipped_non_default_desktop"] = True
+        if res.get("binding_refresh_error"):
+            safe["binding_refresh_error"] = res["binding_refresh_error"]
         print(json.dumps(safe, ensure_ascii=False, indent=2))
         return 0
     if args.command == "stop":
@@ -724,6 +839,32 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "status":
         print(json.dumps(status_report(), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "bind":
+        print(json.dumps({"bound": True, "installed": str(_bind_t3())}, ensure_ascii=False))
+        return 0
+    if args.command == "unbind":
+        print(json.dumps({"bound": False, "removed": _unbind_t3()}, ensure_ascii=False))
+        return 0
+    if args.command == "watch-t3":
+        _watch_t3()
+        return 0
+    if args.command in ("connect", "connect-source", "disconnect"):
+        try:
+            with _runtime_lock("launcher.lock", wait=True):
+                if args.command == "connect":
+                    config = t3_connect.ConnectConfig.from_data({"origin": args.url,
+                                                                "environment_id": args.environment,
+                                                                "source": args.source})
+                    t3_connect.connect(CONNECT_FILE, config, sys.stdin.readline(4098).strip(), pairing=args.pairing_stdin)
+                elif args.command == "connect-source":
+                    t3_connect.set_source(CONNECT_FILE, args.source)
+                else:
+                    CONNECT_FILE.unlink(missing_ok=True)
+        except (t3_connect.ConnectError, OSError, ValueError, KeyError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps({"connected": args.command != "disconnect", "source": getattr(args, "source", None)}))
         return 0
     return 1
 

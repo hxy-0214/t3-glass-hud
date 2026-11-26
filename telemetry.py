@@ -30,6 +30,27 @@ _T3_HOME_TITLE = re.compile(_T3_PRODUCT_TITLE, re.I)
 _T3_WEB_SUFFIX = re.compile(r"\s*[-—–·]\s*" + _T3_PRODUCT_TITLE + r"$", re.I)
 _T3_ACCESSIBLE_CAPTION = re.compile(r"^[^:：/]+(?::\s+|：\s*)(.+)$")
 
+def t3_caption(caption: str) -> str:
+    caption = _T3_WEB_SUFFIX.sub("", caption.strip())
+    return "" if _T3_HOME_TITLE.fullmatch(caption) else caption
+
+
+def caption_thread_ids(caption: str, candidates) -> set[str]:
+    """Match desktop and accessible captions without choosing between duplicates."""
+    bare = t3_caption(caption)
+    if not bare:
+        return set()
+    matches = set()
+    for cap in {bare, caption.strip()}:
+        accessible = _T3_ACCESSIBLE_CAPTION.fullmatch(cap)
+        spoken = accessible[1].strip() if accessible else None
+        matches.update(tid for tid, title, project in candidates if title == cap or (project and (
+            cap in (f"{project} / {title}", f"{title} - {project}", f"{project} · {title}")
+            or spoken == f"{title} - {project}"
+        )))
+    return matches
+
+
 _KNOWN_MODEL_NAMES: dict[str, str] = {
     "gemini-flash-worker-agy": "Flash",
     "gemini-pro-orchestrator": "Orchestrator (Carbon)",
@@ -784,39 +805,34 @@ class T3TelemetryHub:
             return self._catalog_cache.get(base) or _KNOWN_MODEL_NAMES.get(base) or raw
         return raw
 
-    def _active_thread(self, caption: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _caption_threads(db, caption: str) -> set[str]:
+        candidates = db.execute("""
+            SELECT t.thread_id, trim(t.title), trim(p.title)
+            FROM orchestration_v2_projection_threads AS t
+            LEFT JOIN projection_projects AS p ON p.project_id = t.project_id
+            WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+              AND trim(t.title) != '' AND instr(?, trim(t.title)) > 0
+        """, (caption,)).fetchall()
+        return caption_thread_ids(caption, candidates)
+
+    def caption_threads(self, caption: str) -> set[str]:
+        if not t3_caption(caption) or not self.state_db_path.is_file():
+            return set()
+        with closing(sqlite3.connect(self.state_db_path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+            return self._caption_threads(db, caption)
+
+    def _active_thread(self, caption: str, thread_id: str | None = None) -> dict[str, Any] | None:
         caption = caption.strip()
-        if not caption or _T3_HOME_TITLE.fullmatch(caption) or not self.state_db_path.is_file():
+        if (not thread_id and not t3_caption(caption)) or not self.state_db_path.is_file():
             return None
-        # The desktop renders "project / title". Screen-reader mode uses
-        # "status: title - project". Also accept a web caption with its application suffix.
-        bare = _T3_WEB_SUFFIX.sub("", caption)
-        captions = (caption,) if bare == caption else (caption, bare)
         try:
             with closing(sqlite3.connect(self.state_db_path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
-                candidates = db.execute("""
-                    SELECT t.thread_id, trim(t.title), trim(p.title)
-                    FROM orchestration_v2_projection_threads AS t
-                    LEFT JOIN projection_projects AS p ON p.project_id = t.project_id
-                    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-                      AND trim(t.title) != '' AND instr(?, trim(t.title)) > 0
-                """, (caption,)).fetchall()
-                matches = set()
-                for cap in captions:
-                    if not cap or _T3_HOME_TITLE.fullmatch(cap):
-                        continue
-                    accessible = _T3_ACCESSIBLE_CAPTION.fullmatch(cap)
-                    spoken = accessible[1].strip() if accessible else None
-                    matches.update(
-                        tid for tid, title, project in candidates
-                        if title == cap or (project and (
-                            cap in (f"{project} / {title}", f"{title} - {project}", f"{project} · {title}")
-                            or spoken == f"{title} - {project}"
-                        ))
-                    )
-                if len(matches) != 1:
-                    return None
-                thread_id, = matches
+                if thread_id is None:
+                    matches = self._caption_threads(db, caption)
+                    if len(matches) != 1:
+                        return None
+                    thread_id, = matches
                 row = db.execute("""
                     SELECT t.title, t.provider_instance_id, t.default_provider,
                            json_extract(t.payload_json,'$.modelSelection.model'),
@@ -1011,7 +1027,8 @@ class T3TelemetryHub:
         return {"codex": codex_week, "codex_hint": "" if codex_week else (codex_hint or "未上报周额度"),
                 "antigravity": agy}
 
-    def snapshot(self, *, win_title: str | None = None, details: bool = True) -> dict[str, Any]:
+    def snapshot(self, *, win_title: str | None = None, details: bool = True,
+                 thread_id: str | None = None) -> dict[str, Any]:
         with self._snapshot_lock:
             now = time.monotonic()
             if win_title is not None:
@@ -1019,12 +1036,12 @@ class T3TelemetryHub:
             else:
                 caption, observed = self._window_seen
                 win_title = caption if now - observed < 4 else ""
-            return self._snapshot(win_title, details)
+            return self._snapshot(win_title, details, thread_id)
 
-    def _snapshot(self, win_title, details):
+    def _snapshot(self, win_title, details, thread_id=None):
         settings = self.settings.get()
         now = time.time()
-        active = self._active_thread(win_title or "")
+        active = self._active_thread(win_title or "", thread_id)
         if active is None:
             self._live_text.clear()
             weekly = self._weekly(None, [], "", now) if details else None

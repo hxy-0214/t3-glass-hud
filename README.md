@@ -1,6 +1,6 @@
 # T3 Glass HUD
 
-运行在 Windows 上的独立桌面悬浮挂件。启动后始终置顶，显示当前 T3 对话的上下文占用率、输出速率、吞吐曲线和周剩余额度。没有可识别的会话时，挂件留在桌面待机。
+运行在 Windows 上的 T3 Code 桌面状态球。它可以随 T3 Code 一起打开，独立置顶显示当前会话的状态、上下文和输出速率。笔记本和台式机之间通过 T3 Connect HTTPS 读取远端会话。
 
 收起时是直径 54 DIP 的磨砂圆环，点击展开为 352 × 188 DIP 面板（左栏 140 DIP、右栏 212 DIP）。再次点击或按 `Esc` 收起，按住拖动可调整并保存桌面位置。
 
@@ -10,11 +10,34 @@
 
 ## 快速开始
 
-在项目目录中双击 [启动玻璃挂件.cmd](启动玻璃挂件.cmd) 即可启动本地服务并显示挂件。移动、最小化或关闭 T3 窗口时，挂件继续留在原位。
+在项目目录中为当前 Windows 用户绑定一次，之后从原来的快捷方式、任务栏或程序打开 T3 Code，状态球都会自动出现。支持稳定版、Beta 和 Nightly。
+
+```powershell
+python -B -X utf8 server.py bind
+```
+
+移动或最小化 T3、切换应用时，状态球保持原位。随 T3 启动的挂件在 T3 完全退出后关闭。手动退出挂件会持续到下次打开 T3。也可以双击 [启动玻璃挂件.cmd](启动玻璃挂件.cmd) 独立运行，这样退出 T3 后仍能在桌面待机。
 
 右键系统托盘图标可以重置桌面位置或退出悬浮窗。双击 [关闭玻璃挂件.cmd](关闭玻璃挂件.cmd) 会一并退出挂件和本地遥测服务。
 
 运行环境要求：Windows 10/11 x64（Windows 11 Build 22000+ 启用原生 Composition 磨砂，旧版系统回退传统 Acrylic）、Python 3.11+ 以及 Microsoft Edge WebView2 Runtime。运行时安装文件与配置保存在 `%USERPROFILE%\.t3-glass-hud\`。
+
+## 两台电脑的 T3 Connect
+
+两台电脑各自绑定一次，并为观察端配对另一台 T3 环境。选择台式机上的对话，笔记本的球就读取台式机上该对话的状态，反向使用相同。远端读数标有“远端”。模型、上下文和整轮输出速率以源端已有的数据为准，尚未上报的数字显示为“—”。本地会话仍显示本机读数及额度。
+
+首次配对时，在会话所在电脑用 T3 官方命令签发仅含 `orchestration:read` 的短期配对码。在观察端用同一个 Python 安装 `cryptography`，然后把一次性码通过标准输入交给 `connect`。`$PeerEnvironment` 和 `$PeerOrigin` 分别为对端的环境 ID 和 T3 Connect HTTPS 地址，可从 T3 的环境列表查询。以下输入配对码的示例适用于 PowerShell 7.1 及以上版本。
+
+```powershell
+& "$env:USERPROFILE\.t3\bin\t3.cmd" auth pairing create --scope orchestration:read --ttl 10m --label "T3 Glass HUD"
+```
+
+```powershell
+python -m pip install cryptography
+(Read-Host '对端一次性配对码' -MaskInput) | python -B -X utf8 server.py connect --pairing-stdin --environment $PeerEnvironment --url $PeerOrigin
+```
+
+观察端用 Windows 数据保护 API（DPAPI）将只读授权和设备密钥加密保存在当前用户目录，随后通过 T3 Connect 自动续期。两端同一项目出现同名对话时，可运行 `python server.py connect-source local` 或 `python server.py connect-source remote` 指定来源，切回自动识别用 `python server.py connect-source auto`。用 `python server.py unbind` 可取消随 T3 启动，`python server.py disconnect` 可移除本机保存的对端授权，源端也可在 T3 的共享与访问设置中撤销该客户端。 [T3 Code 官方远程访问说明](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md)
 
 ## 界面与读数说明
 
@@ -35,6 +58,8 @@
 | [telemetry.py](telemetry.py) / [stream_rate.py](stream_rate.py) | 匹配当前对话，读取 T3 SQLite 与本地增量日志并统计速率 |
 | [weekly_quota.py](weekly_quota.py) | 后台拉取并缓存周额度 |
 | [server.py](server.py) | 本地鉴权 HTTP 服务、启动包校验、编译与启停命令 |
+| [t3_lifecycle.py](t3_lifecycle.py) | 当前用户的启动绑定、本地运行文件及 T3 进程识别 |
+| [t3_connect.py](t3_connect.py) | T3 Connect 只读授权、会话来源匹配与远端指标采集 |
 | [host/T3GlassHud.cs](host/T3GlassHud.cs) / [host/T3GlassHud-win-x64.zip](host/T3GlassHud-win-x64.zip) | WebView2 原生宿主、桌面磨砂底窗、独立置顶与位置保存、会话标题识别和收展控制 |
 | [web/index.html](web/index.html) / [web/styles.css](web/styles.css) / [web/app.js](web/app.js) | 表盘、面板布局、轮廓采样与边缘流光绘制 |
 | [DESIGN.md](DESIGN.md) | 视觉规格、六态色板与渲染性能约束 |

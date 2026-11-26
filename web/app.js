@@ -684,14 +684,20 @@
     const action = expanded ? '收起' : '展开';
     surface.setAttribute('aria-label', action + '当前对话指标，上下文 ' + el('percent').textContent);
 
-    el('model').textContent = offline ? '连接中…' : (active?.model || active?.provider || '等待当前对话');
+    const connectState = snap?.connect_state;
+    const connectLabel = {pending: '等待远端确认', offline: '远端连接不可用',
+                          ambiguous: '会话同名，请指定来源', missing: '未找到当前会话'}[connectState];
+    el('model').textContent = offline ? '连接中…' : (active?.model || active?.provider || connectLabel || '等待当前对话');
     el('model').title = active?.model_id && active.model_id !== active.model
       ? `${active.model} (${active.model_id})`
-      : (active?.model || '');
+      : (active?.model || connectLabel || '');
+    if (active?.model_is_selection) el('model').title = `T3 已选模型：${active.model}`;
 
     const tagEl = el('model-tag');
-    if (!offline && active?.model_tag) {
-      tagEl.textContent = active.model_tag;
+    const modelTag = connectState === 'local_peer_offline' ? '本机' : active?.model_tag || (connectState === 'remote' ? '远端' : '');
+    tagEl.title = connectState === 'local_peer_offline' ? '远端暂时不可用，当前显示本机会话' : '';
+    if (!offline && modelTag) {
+      tagEl.textContent = modelTag;
       tagEl.classList.remove('hidden');
     } else {
       tagEl.textContent = '';
