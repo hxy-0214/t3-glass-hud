@@ -661,6 +661,7 @@ class TelemetryUnitTests(unittest.TestCase):
 
             full_agy = hub.snapshot(win_title="Proj / AgyThread", details=True)["active"]
             self.assertEqual(full_agy["model"], "Orchestrator (Carbon)")
+            self.assertEqual(full_agy["effort"], "High")
             self.assertEqual(full_agy["cached_pct"], 98.0)
             self.assertEqual(full_agy["total_output_tokens"], 3800)
             self.assertEqual(full_agy["avg_tok_per_sec"], 70.0)
@@ -677,9 +678,19 @@ class TelemetryUnitTests(unittest.TestCase):
                 fh.write(json.dumps({"step_index": 272, "type": "GENERIC", "source": "MODEL", "created_at": "2026-11-23T01:02:50Z"}) + "\n")
             after_append = hub.snapshot(win_title="Proj / AgyThread", details=True)["active"]
             self.assertEqual(after_append["total_output_tokens"], 4300)
+            with (logs_dir / "transcript_full.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "step_index": 273, "type": "PLANNER_RESPONSE", "source": "MODEL",
+                    "model": "gemini-flash-worker-agy", "created_at": "2026-11-23T01:02:55Z",
+                }) + "\n")
+            worker = hub.snapshot(win_title="Proj / AgyThread", details=False)["active"]
+            self.assertEqual((worker["model"], worker["worker_model"], worker["effort"]),
+                             ("Orchestrator (Carbon)", "gemini-flash-worker-agy", "High"))
+            self.assertEqual(worker["model_tag"], "Flash")
 
             full_codex = hub.snapshot(win_title="Proj / CodexThread", details=True)["active"]
             self.assertEqual(full_codex["model"], "GPT-6.2-Astra")
+            self.assertEqual(full_codex["effort"], "xHigh")
             self.assertEqual(full_codex["model_tag"], "xHigh")
             self.assertEqual(full_codex["cached_pct"], 90.0)
             self.assertEqual(full_codex["tok_per_sec"], 50.0)
@@ -697,11 +708,39 @@ class TelemetryUnitTests(unittest.TestCase):
                 )
             switched = hub.snapshot(win_title="Proj / CodexThread", details=True)["active"]
             self.assertEqual(switched["model"], "GPT-6.2-Sol")
+            self.assertIsNone(switched["effort"])
             self.assertIsNone(switched["tok_per_sec"])
             self.assertIsNone(switched["peak_tok_per_sec"])
             self.assertIsNone(switched["avg_tok_per_sec"])
             self.assertEqual(switched["tps_history"], [])
             self.assertEqual(switched["speed_mode"], "waiting")
+
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("UPDATE orchestration_v2_projection_runs SET payload_json=? WHERE run_id='run-codex'",
+                           (json.dumps({"executedModel": "gpt-6.2-astra-xhigh"}),))
+            previous_run = hub.snapshot(win_title="Proj / CodexThread", details=False)["active"]
+            self.assertIsNone(previous_run["effort"])
+
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?)", (
+                    "next-codex", "th-codex", 2, "running", "2026-11-23T01:03:00Z",
+                    json.dumps({"startedAt": "2026-11-23T01:03:00Z", "executedModel": "gpt-6.2-sol",
+                                "modelSelection": {"model": "gpt-6.2-sol"}}), "codex",
+                ))
+            path = codex_log / "rollout-codex-nat-001.jsonl"
+            for timestamp, tier, expected in (
+                ("2026-11-23T01:02:00Z", "xhigh", None),
+                ("2026-11-23T01:03:01Z", "MAX", "Max"),
+                ("2026-11-23T01:03:02Z", None, None),
+            ):
+                with self.subTest(timestamp=timestamp), path.open("a", encoding="utf-8") as log:
+                    payload = {"model": "gpt-6.2-sol"}
+                    if tier:
+                        payload["effort"] = tier
+                    log.write(json.dumps({"timestamp": timestamp, "type": "turn_context", "payload": payload}) + "\n")
+                    log.flush()
+                    current = hub.snapshot(win_title="Proj / CodexThread", details=False)["active"]
+                    self.assertEqual(current["effort"], expected)
 
 
 if __name__ == "__main__":

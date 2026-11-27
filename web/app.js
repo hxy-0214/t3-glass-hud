@@ -687,22 +687,19 @@
     const connectState = snap?.connect_state;
     const connectLabel = {pending: '等待远端确认', offline: '远端连接不可用',
                           ambiguous: '会话同名，请指定来源', missing: '未找到当前会话'}[connectState];
-    el('model').textContent = offline ? '连接中…' : (active?.model || active?.provider || connectLabel || '等待当前对话');
-    el('model').title = active?.model_id && active.model_id !== active.model
+    const modelEl = el('model');
+    const worker = active?.worker_model === 'gemini-flash-worker-agy' ? ' · Flash' : '';
+    modelEl.textContent = offline ? '连接中…' : (active?.model ? active.model + worker
+      : active?.provider || connectLabel || '等待当前对话');
+    modelEl.title = active?.model_id && active.model_id !== active.model
       ? `${active.model} (${active.model_id})`
       : (active?.model || connectLabel || '');
-    if (active?.model_is_selection) el('model').title = `T3 已选模型：${active.model}`;
+    if (active?.model_is_selection) modelEl.title = `T3 已选模型：${active.model}`;
+    if (!offline && active?.model) modelEl.title += worker;
 
     const tagEl = el('model-tag');
-    const modelTag = connectState === 'local_peer_offline' ? '本机' : active?.model_tag || (connectState === 'remote' ? '远端' : '');
-    tagEl.title = connectState === 'local_peer_offline' ? '远端暂时不可用，当前显示本机会话' : '';
-    if (!offline && modelTag) {
-      tagEl.textContent = modelTag;
-      tagEl.classList.remove('hidden');
-    } else {
-      tagEl.textContent = '';
-      tagEl.classList.add('hidden');
-    }
+    tagEl.textContent = offline ? '' : active?.effort || '';
+    tagEl.classList.toggle('hidden', !tagEl.textContent);
 
     el('used').textContent = k(active?.used_tokens);
     el('limit').textContent = k(active?.max_tokens);

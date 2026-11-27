@@ -69,7 +69,7 @@ class WidgetLayoutTests(unittest.TestCase):
         snapshot = {
             "active": {
                 "model": "Orchestrator (Neon)",
-                "model_tag": "xHigh",
+                "effort": "xHigh",
                 "used_pct": 80,
                 "used_tokens": 380000,
                 "max_tokens": 475000,
@@ -239,6 +239,41 @@ class WidgetLayoutTests(unittest.TestCase):
                         self.assertEqual(geometry["clipped"], [])
                     finally:
                         page.close()
+            browser.close()
+
+    def test_model_capsule_tracks_only_current_effort_for_each_source(self):
+        snapshot = {"active": None}
+        cases = (
+            (None, "GPT-6.2-Astra", "Max", False, "reasoning", "思考中"),
+            ("local_peer_offline", "GPT-6.2-Sol", "xHigh", False, "working", "执行中"),
+            ("local", "Orchestrator (Carbon)", "High", True, "working", "执行中"),
+            ("remote", "GPT-6.2-Astra", "Max", False, "reasoning", "思考中"),
+            ("remote", "GPT-6.2-Sol", None, False, "working", "执行中"),
+            ("local_peer_offline", "Orchestrator (Carbon)", None, True, "working", "执行中"),
+        )
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel="msedge")
+            page = browser.new_page(viewport={"width": 352, "height": 188}, reduced_motion="reduce")
+            self.routed(page, snapshot)
+            page.locator("#surface").click()
+            tag = page.locator("#model-tag")
+            for source, model, effort, worker, activity, status in cases:
+                with self.subTest(source=source, model=model, effort=effort):
+                    snapshot.update(connect_state=source, active={
+                        "model": model, "effort": effort, "is_generating": True, "activity_state": activity,
+                        "worker_model": "gemini-flash-worker-agy" if worker else None,
+                        "model_tag": "远端",
+                    })
+                    page.wait_for_function("""([model, effort]) =>
+                        document.querySelector('#model').textContent === model &&
+                        document.querySelector('#model-tag').textContent === effort""",
+                        arg=[model + (" · Flash" if worker else ""), effort or ""])
+                    self.assertEqual(tag.is_visible(), bool(effort))
+                    self.assertEqual(tag.evaluate("el => el.getClientRects().length"), bool(effort))
+                    self.assertEqual(page.locator("#speed-label").inner_text(), status)
+            snapshot.update(connect_state="offline", active=None)
+            page.wait_for_function("document.querySelector('#model').textContent === '远端连接不可用'")
+            self.assertFalse(tag.is_visible())
             browser.close()
 
     @staticmethod

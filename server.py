@@ -30,7 +30,7 @@ import t3_connect
 import t3_lifecycle as lifecycle
 from telemetry import RUNTIME_ROOT, SettingsManager, T3TelemetryHub
 
-HUD_VERSION = "1.11.0"
+HUD_VERSION = "1.11.1"
 APP_DIR = Path(__file__).resolve().parent
 WEB_DIR = APP_DIR / "web"
 HOST_CS = APP_DIR / "host" / "T3GlassHud.cs"

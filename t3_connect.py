@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from stream_rate import RateSample, rate_stats
-from telemetry import caption_thread_ids, parse_iso_timestamp, t3_caption
+from telemetry import _effort_for_model, _model_base, caption_thread_ids, model_display_name, parse_iso_timestamp, t3_caption
 
 
 SOURCES = ("auto", "local", "remote")
@@ -196,7 +196,7 @@ class ConnectClient:
         return message + "." + _b64url(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
 
     def _request(self, path: str, headers: dict, data: bytes | None = None) -> dict:
-        common = {"Accept": "application/json", "x-t3-orchestration-protocol": "2", "User-Agent": "T3GlassHUD/1.11.0"}
+        common = {"Accept": "application/json", "x-t3-orchestration-protocol": "2", "User-Agent": "T3GlassHUD/1.11.1"}
         request = urllib.request.Request(self.config.origin + path, data=data, headers={**common, **headers})
         try:
             with self._opener.open(request, timeout=3.5) as response:
@@ -313,7 +313,7 @@ def _model(value):
 
 
 def projection_metrics(payload: dict, environment: str, thread_id: str) -> dict:
-    """Project only numeric readings and state from the selected source's bounded response."""
+    """Extract readings, model metadata, and state from the selected bounded response."""
     projection = _obj(payload.get("projection"))
     thread = _obj(projection.get("thread"))
     if thread.get("id") != thread_id or thread.get("deletedAt"):
@@ -353,9 +353,26 @@ def projection_metrics(payload: dict, environment: str, thread_id: str) -> dict:
     attempts = {a.get("id"): a.get("runId") for a in _rows(projection, "attempts") if a.get("id")}
     run_models = {r["id"]: _model(r.get("executedModel")) or _model(_obj(r.get("reportedModelSelection")).get("model"))
                   for r in runs if r.get("id")}
-    model = _model(run.get("executedModel")) or _model(reported.get("model"))
-    if not model and turns and (not generating or attempts.get(turns[-1].get("runAttemptId")) == run.get("id")):
-        model = _model(turns[-1].get("model"))
+    executed_model = _model(run.get("executedModel"))
+    reported_model = _model(reported.get("model"))
+    model = executed_model or reported_model
+    latest_turn = turns[-1] if turns else {}
+    turn_in_run = bool(run.get("id")) and attempts.get(latest_turn.get("runAttemptId")) == run["id"]
+    turn_model = _model(latest_turn.get("model"))
+    if not model and (not generating or turn_in_run):
+        model = turn_model
+
+    run_selection = _obj(run.get("modelSelection"))
+    thread_selection = _obj(thread.get("modelSelection"))
+    run_model = _model(run_selection.get("model"))
+    thread_model = _model(thread_selection.get("model"))
+    selected_model = run_model or thread_model
+    thread_selections = ((thread_model, thread_selection.get("options")),)
+    if (not generating and _model_base(thread_model) != _model_base(model or run_model)
+            and _effort_for_model(thread_model, *thread_selections)):
+        selected_model = thread_model
+        model = None
+
     samples = []
     if model:
         for turn in turns:
@@ -367,11 +384,27 @@ def projection_metrics(payload: dict, environment: str, thread_id: str) -> dict:
             if count is not None and start is not None and end is not None and end > start:
                 samples.append(RateSample(model, count, end - start, end))
     stats = rate_stats(samples, model)
-    selected_model = _model(_obj(run.get("modelSelection")).get("model")) or _model(_obj(thread.get("modelSelection")).get("model"))
     display_model = model or selected_model
+    instance = thread.get("providerInstanceId") or provider.get("providerInstanceId")
+    same_provider = (not provider_id or run.get("providerThreadId") in (None, provider_id)) and (
+        not instance or run.get("providerInstanceId") in (None, instance)
+    )
+    # The latest run describes the active request. At idle, a changed selection can supersede it.
+    run_is_current = same_provider and (generating or not thread_model or (
+        _model_base(thread_model) == _model_base(display_model) and run_model in (None, thread_model)
+    ))
+    run_selections = (
+        (run_model, run_selection.get("options")),
+        (executed_model, None),
+        (reported_model, None),
+        (turn_model if turn_in_run else None, None),
+    ) if run_is_current else ()
+    selections = run_selections + thread_selections if generating else thread_selections + run_selections
+    effort = _effort_for_model(display_model, *selections)
     return {"thread_id": f"{environment}:{thread_id}", "environment_id": environment,
             "provider": _model(provider.get("driver")),
-            "model": display_model, "model_id": display_model, "model_is_selection": bool(selected_model and not model),
+            "model": model_display_name(display_model), "model_id": display_model,
+            "model_is_selection": bool(selected_model and not model), "effort": effort,
             "activity_state": activity, "is_generating": generating,
             "used_tokens": used, "max_tokens": maximum, "used_pct": percentage,
             "speed_mode": "last_turn" if samples else "waiting", **stats}

@@ -97,6 +97,18 @@ def _split_model_effort_suffix(slug: str | None) -> tuple[str | None, str | None
     return m.group("base"), _EFFORT_LABELS.get(m.group("tier").lower())
 
 
+def _model_base(slug: str | None) -> str | None:
+    return _split_model_effort_suffix(slug)[0] or slug
+
+
+def model_display_name(slug: str | None, catalog: dict[str, str] | None = None) -> str | None:
+    if not slug:
+        return None
+    names = catalog or {}
+    base = _model_base(slug)
+    return names.get(slug) or _KNOWN_MODEL_NAMES.get(slug) or names.get(base) or _KNOWN_MODEL_NAMES.get(base) or slug
+
+
 def _extract_effort(options: Any) -> str | None:
     if isinstance(options, str):
         raw = options.strip().lower()
@@ -110,6 +122,16 @@ def _extract_effort(options: Any) -> str | None:
                 val = str(entry.get("value") or "").strip().lower()
                 if val in _EFFORT_LABELS:
                     return _EFFORT_LABELS[val]
+    return None
+
+
+def _effort_for_model(model: str | None, *selections: tuple[str | None, Any]) -> str | None:
+    base = _model_base(model)
+    for slug, options in selections:
+        if base and _model_base(slug) == base:
+            effort = _extract_effort(options) or _split_model_effort_suffix(slug)[1]
+            if effort:
+                return effort
     return None
 
 
@@ -337,6 +359,7 @@ class _CodexSessionState:
     model: str | None = None
     model_at: float | None = None
     effort: str | None = None
+    effort_at: float | None = None
     model_context_window: int | None = None
     used_tokens: int | None = None
     context_at: float | None = None
@@ -358,6 +381,7 @@ class _CodexSessionState:
         self.model = None
         self.model_at = None
         self.effort = None
+        self.effort_at = None
         self.model_context_window = None
         self.used_tokens = None
         self.context_at = None
@@ -413,8 +437,8 @@ class _CodexSessionState:
                     self.model = pl["model"].strip()
                     self.model_at = ts
                 eff = pl.get("effort") or pl.get("reasoning_effort")
-                if isinstance(eff, str) and eff.strip():
-                    self.effort = eff.strip()
+                self.effort = eff.strip() if isinstance(eff, str) else None
+                self.effort_at = ts
             if rec_type == "token_usage_record" and isinstance(pl, dict):
                 usage = pl.get("usage")
                 if isinstance(usage, dict):
@@ -447,11 +471,15 @@ class _CodexSessionState:
                     cfg = pl.get("thread_settings")
                     if isinstance(cfg, dict):
                         if isinstance(cfg.get("model"), str) and cfg["model"].strip():
-                            self.model = cfg["model"].strip()
+                            model = cfg["model"].strip()
+                            if model != self.model:
+                                self.effort = self.effort_at = None
+                            self.model = model
                             self.model_at = ts
-                        eff = cfg.get("reasoning_effort") or cfg.get("effort")
-                        if isinstance(eff, str) and eff.strip():
-                            self.effort = eff.strip()
+                        if "reasoning_effort" in cfg or "effort" in cfg:
+                            eff = cfg.get("reasoning_effort") or cfg.get("effort")
+                            self.effort = eff.strip() if isinstance(eff, str) else None
+                            self.effort_at = ts
                 elif pt in ("task_started", "user_message"):
                     if ts is not None and (pt == "task_started" or self.step_start_ts is None):
                         self.step_start_ts = ts
@@ -541,6 +569,7 @@ class CodexLogProbe:
             "model": state.model,
             "model_at": state.model_at,
             "effort": state.effort,
+            "effort_at": state.effort_at,
             "used_tokens": state.used_tokens,
             "context_at": state.context_at,
             "max_tokens": state.model_context_window,
@@ -797,13 +826,7 @@ class T3TelemetryHub:
                 for item in self._cached_json(path).get("models") or []:
                     if isinstance(item, dict) and item.get("slug") and item.get("name"):
                         self._catalog_cache[str(item["slug"])] = str(item["name"])
-        resolved = self._catalog_cache.get(raw) or _KNOWN_MODEL_NAMES.get(raw)
-        if resolved:
-            return resolved
-        base, _ = _split_model_effort_suffix(raw)
-        if base:
-            return self._catalog_cache.get(base) or _KNOWN_MODEL_NAMES.get(base) or raw
-        return raw
+        return model_display_name(raw, self._catalog_cache)
 
     @staticmethod
     def _caption_threads(db, caption: str) -> set[str]:
@@ -1093,13 +1116,28 @@ class T3TelemetryHub:
                 raw_model = base_model or probe_model
 
         display_model = self._resolve_model_display(raw_model)
-        worker_display = self._resolve_model_display(worker_model) if worker_model else None
-        effort_label = (
-            _extract_effort(active.get("run_options") or active.get("thread_options"))
-            or _extract_effort(probe.get("effort"))
-            or _split_model_effort_suffix(raw_model)[1]
+        thread_selection = ((active["model"], active["thread_options"]),)
+        run_is_current = not user_switched and (
+            active["running"] or not active["model"] or _model_base(active["model"]) == _model_base(raw_model)
         )
-        model_tag = worker_display or effort_label
+        run_selections = (
+            (active["run_model"], active["run_options"]),
+            (active["exec_model"], None),
+            (active["rep_model"], None),
+        ) if run_is_current else ()
+        selections = run_selections + thread_selection if active["running"] else thread_selection + run_selections
+        effort_label = _effort_for_model(raw_model, *selections)
+        if (not effort_label and run_is_current and not probe.get("awaiting_first_planner")
+                and raw_model and _model_base(probe_model) == _model_base(raw_model)):
+            run_start = active["run_start"]
+
+            def in_current_run(stamp):
+                return not active["run_id"] or (stamp is not None and run_start is not None and stamp >= run_start)
+
+            if in_current_run(probe.get("effort_at")):
+                effort_label = _extract_effort(probe.get("effort"))
+            if not effort_label and in_current_run(probe.get("model_at")):
+                effort_label = _split_model_effort_suffix(probe_model)[1]
 
         limits = settings.get("custom_context_limits", {})
         maximum = (
@@ -1111,15 +1149,12 @@ class T3TelemetryHub:
         )
         pct = round(min(100, 100 * used / maximum), 1) if used is not None and maximum and maximum > 0 else None
         quotas, hint = self._quota(active, probe, now) if details else ([], "")
-        def base(model):
-            return _split_model_effort_suffix(model)[0] or model
-
         stats = probe
         mode = "last_step"
         total = probe.get("total_output_tokens")
         ended = probe.get("sample_ended_at")
         current_step = bool(active["running"] and active["run_start"] is not None and ended is not None
-                            and ended >= active["run_start"] and base(probe_model) == base(worker_model or raw_model))
+                            and ended >= active["run_start"] and _model_base(probe_model) == _model_base(worker_model or raw_model))
         if active["turns"]:
             samples = []
             total = 0
@@ -1127,11 +1162,11 @@ class T3TelemetryHub:
                 total += count
                 start, end = parse_iso_timestamp(started), parse_iso_timestamp(completed)
                 if start is not None and end is not None and end > start:
-                    samples.append(RateSample(base(model), count, end - start, end))
+                    samples.append(RateSample(_model_base(model), count, end - start, end))
             if not current_step:
-                stats = rate_stats(samples, base(raw_model))
+                stats = rate_stats(samples, _model_base(raw_model))
                 mode = "last_turn"
-        elif user_switched or (raw_model and base(probe_model) != base(worker_model or raw_model)):
+        elif user_switched or (raw_model and _model_base(probe_model) != _model_base(worker_model or raw_model)):
             stats = {}
         stream = None
         row = active["stream_row"]
@@ -1149,7 +1184,7 @@ class T3TelemetryHub:
                 "thread_title": active["title"],
                 "model": display_model,
                 "model_id": raw_model,
-                "model_tag": model_tag,
+                "model_tag": self._resolve_model_display(worker_model) or effort_label,
                 "worker_model": worker_model,
                 "effort": effort_label,
                 "provider": active["provider"],

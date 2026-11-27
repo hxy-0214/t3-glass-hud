@@ -12,7 +12,7 @@ class BindingTests(unittest.TestCase):
     def test_binding_upgrades_an_existing_manual_host_without_claiming_ownership(self):
         state = lifecycle.BindingSession({(10, 100)}, handled=True)
         with (patch.object(server, "_read_server_info", return_value={}),
-              patch.object(server, "_service_health", return_value={"version": "1.10.0", "pid": 40}),
+              patch.object(server, "_service_health", return_value={"version": "1.11.0", "pid": 40}),
               patch.object(lifecycle, "host_instances", return_value=[(30, 300)]),
               patch.object(server, "_start_or_upgrade") as upgrade):
             server._upgrade_bound_install(state)

@@ -42,7 +42,7 @@ class ProjectionTests(unittest.TestCase):
         del row["executedModel"]
         row["modelSelection"] = {"model": "gpt-6.2-astra"}
         metrics = remote.projection_metrics(data, PEER, "thread-b")
-        self.assertEqual(metrics["model"], "gpt-6.2-astra")
+        self.assertEqual((metrics["model"], metrics["model_id"]), ("GPT-6.2-Astra", "gpt-6.2-astra"))
         self.assertTrue(metrics["model_is_selection"])
         self.assertIsNone(metrics["tok_per_sec"])
 
@@ -53,6 +53,72 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(metrics["thread_id"], f"{PEER}:thread-b")
         self.assertNotIn("private", json.dumps(metrics))
         self.assertNotIn("stream_window", metrics)
+
+    def test_effort_uses_the_applicable_selection_and_exports_only_its_label(self):
+        data = projection()
+        rows = data["projection"]
+        run, = rows["runs"]
+        run["modelSelection"] = {"model": "gpt-6.2-sol", "options": [
+            {"id": "reasoningEffort", "value": " XHIGH "},
+            {"id": "unrelated", "value": "private option"},
+        ]}
+        rows["thread"]["modelSelection"] = {"model": "gpt-6.2-sol", "options": [
+            {"id": "reasoningEffort", "value": "max"},
+        ]}
+        data["authorization"] = "private credential"
+
+        def effort():
+            metrics = remote.projection_metrics(data, PEER, "thread-b")
+            self.assertNotIn("private", json.dumps(metrics))
+            self.assertNotIn("options", metrics)
+            return metrics["effort"]
+
+        self.assertEqual(effort(), "xHigh")
+        run["modelSelection"]["options"].pop(0)
+        self.assertEqual(effort(), "Max")
+        run["modelSelection"] = {"model": "gpt-6.2-astra-max", "options": [
+            {"id": "reasoningEffort", "value": "high"},
+        ]}
+        rows["thread"]["modelSelection"]["model"] = "gpt-6.2-astra"
+        self.assertIsNone(effort())
+        rows["thread"].pop("modelSelection")
+        run["executedModel"] = "gpt-6.2-sol-xhigh"
+        self.assertEqual(effort(), "xHigh")
+        run["providerThreadId"] = "previous-provider-thread"
+        self.assertIsNone(effort())
+
+    def test_effort_uses_current_idle_selection_and_never_reuses_an_older_run(self):
+        data = projection(running=False)
+        rows = data["projection"]
+        run, = rows["runs"]
+        run["modelSelection"] = {"model": "gpt-6.2-sol", "options": [
+            {"id": "reasoningEffort", "value": "max"},
+        ]}
+        rows["thread"]["modelSelection"] = {"model": "gpt-6.2-sol", "options": [
+            {"id": "reasoning_effort", "value": "medium"},
+        ]}
+        current = remote.projection_metrics(data, PEER, "thread-b")
+        self.assertEqual((current["effort"], current["tok_per_sec"]), ("Med", 10.0))
+        rows["thread"]["modelSelection"] = {"model": "gpt-6.2-astra"}
+        self.assertIsNone(remote.projection_metrics(data, PEER, "thread-b")["effort"])
+        rows["thread"]["modelSelection"]["options"] = [{"id": "reasoningEffort", "value": "max"}]
+        switched = remote.projection_metrics(data, PEER, "thread-b")
+        self.assertEqual((switched["model"], switched["model_id"], switched["effort"]),
+                         ("GPT-6.2-Astra", "gpt-6.2-astra", "Max"))
+        self.assertTrue(switched["model_is_selection"])
+        self.assertIsNone(switched["tok_per_sec"])
+        self.assertIsNone(switched["peak_tok_per_sec"])
+        self.assertIsNone(switched["avg_tok_per_sec"])
+        self.assertEqual(switched["tps_history"], [])
+
+        rows["thread"]["modelSelection"] = {"model": "gpt-6.2-sol"}
+        rows["runs"].append({"id": "next", "threadId": "thread-b", "ordinal": 2, "status": "completed"})
+        turn, = rows["providerTurns"]
+        turn.update(model="gpt-6.2-sol-xhigh", runAttemptId="previous-attempt")
+        rows["attempts"] = [{"id": "previous-attempt", "runId": "run"}]
+        self.assertIsNone(remote.projection_metrics(data, PEER, "thread-b")["effort"])
+        rows["attempts"][0]["runId"] = "next"
+        self.assertEqual(remote.projection_metrics(data, PEER, "thread-b")["effort"], "xHigh")
 
     def test_reasoning_working_idle_and_unknown_fields(self):
         for kind, running, expected in (("reasoning", True, "reasoning"), ("tool_call", True, "working"),
