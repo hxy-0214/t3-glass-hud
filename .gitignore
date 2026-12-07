@@ -6,3 +6,5 @@ __pycache__/
 AGENTS.md
 HANDOFF.md
 评审/
+formal/.lake/
+rust/target/

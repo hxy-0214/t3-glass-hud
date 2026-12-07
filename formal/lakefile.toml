@@ -1,0 +1,10 @@
+name = "T3HudFormal"
+version = "0.1.0"
+defaultTargets = ["T3HudFormal", "t3-hud-oracle"]
+
+[[lean_lib]]
+name = "T3HudFormal"
+
+[[lean_exe]]
+name = "t3-hud-oracle"
+root = "Main"
